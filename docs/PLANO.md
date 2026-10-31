@@ -7,8 +7,9 @@
 > do dono do projeto**, onde a IA usa as ferramentas para pesquisar na web antes de responder.
 > **Base:** v1.12.0 (commit `f87f454`), 19 ferramentas, 577 testes (571 passam, 6 pulam),
 > 47 arquivos de teste, zero dependências.
-> **Base de hoje (31/10, depois desta rodada):** 597 testes em 49 arquivos (595 passam,
-> 2 pulam por não haver internet dedicada naquele alvo), zero dependências.
+> **Base de hoje (31/10, depois desta rodada):** v1.13.0, 597 testes em 49 arquivos (595
+> passam, 2 pulam: integração sem internet e SIGTERM no Windows), zero dependências. Ainda
+> **não empurrado** — git push no main redeploia o Render.
 > **Medições deste documento:** bateria `scripts/live-test.mjs` contra o deploy real em
 > 31/10/2026 (32 checks, 0 falhas), números do README (seção "Capacidade e carga") e
 > `src/config.mjs`.
@@ -44,7 +45,7 @@ sabe (`discover_urls` exige sitemap de um site conhecido; `crawl_site` percorre 
 primeiro gasto que eu faria), mais US$ 0–600/mês de busca conforme volume (§10). Esforço:
 **F0 1 dia, F1 1,5–2 semanas, F2 2–3 semanas, F3 3–5 dias + 2–3 semanas se comprar busca, F4 1 semana.**
 
-### 0.1 O que já saiu do papel nesta rodada (31/10)
+### 0.1 O que já saiu do papel nesta rodada (31/10, commits 6e6b21 + 06337a, versão 1.13.0)
 
 Feito, medido e com teste:
 
