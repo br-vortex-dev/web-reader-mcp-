@@ -19,7 +19,10 @@
  */
 
 export const SERVER_NAME = "web-reader";
-export const SERVER_VERSION = "1.12.0";
+// 1.13.0: janela de leitura (`offset`) no read_page, robots revalidado no destino
+// do redirect, padrão de maxChars 5000, read_tables em JSON de uma linha por
+// registro e read_document aceitando texto puro.
+export const SERVER_VERSION = "1.13.0";
 
 export const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
