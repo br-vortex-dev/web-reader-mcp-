@@ -22,9 +22,15 @@ const fontes = fs
   .filter((f) => f.endsWith(".mjs"));
 
 const envsCodigo = new Set();
+const tetosCodigo = new Set();
 for (const f of fontes) {
   const txt = fs.readFileSync(path.join(raiz, "src", f), "utf8");
   for (const m of txt.matchAll(/process\.env\.([A-Z0-9_]+)/g)) envsCodigo.add(m[1]);
+  // Nem toda linha da tabela é variável de ambiente: alguns tetos saem de
+  // contas internas (`CACHE_MAX_ENTRY_BYTES`, por exemplo) e são usados pelo
+  // código sem nunca passar por `process.env`. Chamá-los de "sem uso no código"
+  // era o auditor mentindo, não o README.
+  for (const m of txt.matchAll(/export const ([A-Z0-9_]+)/g)) tetosCodigo.add(m[1]);
 }
 
 const envsDoc = new Set(
@@ -32,7 +38,9 @@ const envsDoc = new Set(
 );
 
 const semDoc = [...envsCodigo].filter((e) => !envsDoc.has(e)).sort();
-const fantasma = [...envsDoc].filter((e) => !envsCodigo.has(e)).sort();
+const fantasma = [...envsDoc]
+  .filter((e) => !envsCodigo.has(e) && !tetosCodigo.has(e))
+  .sort();
 
 // ---------- 2. ferramentas ----------
 const { TOOLS } = await import(
