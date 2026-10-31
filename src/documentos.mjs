@@ -500,7 +500,21 @@ export function extrairDocumento(buffer, contentType = "") {
           "link de download (.docx, .pptx ou .epub) e tente de novo",
       };
     }
-    return { formato: "desconhecido", erro: "nao e DOCX, PPTX nem EPUB (nao comeca com assinatura ZIP)" };
+    // Texto puro tambem e um documento, e e o caso mais frequente de erro de
+    // rota num agente: o GitHub, a Wikipedia (action=raw) e metade da web servem
+    // `.txt`, `.md` e `.csv` com `text/plain`. Antes disto a ferramenta devolvia
+    // "nao e DOCX" e o modelo desistia de um arquivo que ele poderia ter lido.
+    const ehTexto = /^text\/(?:plain|csv|markdown)(?:;|$)/.test(tipo);
+    if (ehTexto && !inicio.includes("\0")) {
+      const texto = buffer.toString("utf8").replace(/^\uFEFF/, "");
+      if (texto.trim()) return { formato: "texto puro", texto };
+    }
+    return {
+      formato: "desconhecido",
+      erro:
+        "nao e DOCX, PPTX nem EPUB (nao comeca com assinatura ZIP); se for pagina ou " +
+        "texto use read_page, se for PDF use read_pdf",
+    };
   }
 
   let entradas;

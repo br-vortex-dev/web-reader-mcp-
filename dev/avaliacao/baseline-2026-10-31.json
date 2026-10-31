@@ -1,0 +1,488 @@
+{
+  "geradoEm": "2026-10-31T23:25:45.890Z",
+  "alvo": "stdio local",
+  "rodadas": 1,
+  "duracaoMs": 10501,
+  "ferramentas": [
+    {
+      "ferramenta": "read_page",
+      "casos": 11,
+      "ok": 11,
+      "falha": 0,
+      "rede": 0,
+      "p50ms": 38,
+      "p95ms": 533,
+      "charsMedios": 1948,
+      "tokensMedios": 487
+    },
+    {
+      "ferramenta": "read_tables",
+      "casos": 1,
+      "ok": 1,
+      "falha": 0,
+      "rede": 0,
+      "p50ms": 443,
+      "p95ms": 443,
+      "charsMedios": 4119,
+      "tokensMedios": 1030
+    },
+    {
+      "ferramenta": "extract_faq",
+      "casos": 1,
+      "ok": 1,
+      "falha": 0,
+      "rede": 0,
+      "p50ms": 3,
+      "p95ms": 3,
+      "charsMedios": 166,
+      "tokensMedios": 42
+    },
+    {
+      "ferramenta": "extract_page_info",
+      "casos": 1,
+      "ok": 1,
+      "falha": 0,
+      "rede": 0,
+      "p50ms": 7,
+      "p95ms": 7,
+      "charsMedios": 354,
+      "tokensMedios": 89
+    },
+    {
+      "ferramenta": "extract_links",
+      "casos": 1,
+      "ok": 1,
+      "falha": 0,
+      "rede": 0,
+      "p50ms": 21,
+      "p95ms": 21,
+      "charsMedios": 1251,
+      "tokensMedios": 313
+    },
+    {
+      "ferramenta": "read_multiple_pages",
+      "casos": 1,
+      "ok": 1,
+      "falha": 0,
+      "rede": 0,
+      "p50ms": 95,
+      "p95ms": 95,
+      "charsMedios": 550,
+      "tokensMedios": 138
+    },
+    {
+      "ferramenta": "find_on_page",
+      "casos": 1,
+      "ok": 1,
+      "falha": 0,
+      "rede": 0,
+      "p50ms": 3,
+      "p95ms": 3,
+      "charsMedios": 2289,
+      "tokensMedios": 572
+    },
+    {
+      "ferramenta": "find_relevant",
+      "casos": 1,
+      "ok": 1,
+      "falha": 0,
+      "rede": 0,
+      "p50ms": 13,
+      "p95ms": 13,
+      "charsMedios": 1748,
+      "tokensMedios": 437
+    },
+    {
+      "ferramenta": "find_relevant_multi",
+      "casos": 1,
+      "ok": 1,
+      "falha": 0,
+      "rede": 0,
+      "p50ms": 15,
+      "p95ms": 15,
+      "charsMedios": 2196,
+      "tokensMedios": 549
+    },
+    {
+      "ferramenta": "crawl_site",
+      "casos": 1,
+      "ok": 1,
+      "falha": 0,
+      "rede": 0,
+      "p50ms": 3,
+      "p95ms": 3,
+      "charsMedios": 310,
+      "tokensMedios": 78
+    },
+    {
+      "ferramenta": "discover_urls",
+      "casos": 1,
+      "ok": 1,
+      "falha": 0,
+      "rede": 0,
+      "p50ms": 951,
+      "p95ms": 951,
+      "charsMedios": 549,
+      "tokensMedios": 137
+    },
+    {
+      "ferramenta": "read_json",
+      "casos": 1,
+      "ok": 1,
+      "falha": 0,
+      "rede": 0,
+      "p50ms": 314,
+      "p95ms": 314,
+      "charsMedios": 2433,
+      "tokensMedios": 608
+    },
+    {
+      "ferramenta": "read_feed",
+      "casos": 1,
+      "ok": 1,
+      "falha": 0,
+      "rede": 0,
+      "p50ms": 140,
+      "p95ms": 140,
+      "charsMedios": 514,
+      "tokensMedios": 129
+    },
+    {
+      "ferramenta": "read_pdf",
+      "casos": 1,
+      "ok": 1,
+      "falha": 0,
+      "rede": 0,
+      "p50ms": 285,
+      "p95ms": 285,
+      "charsMedios": 2806,
+      "tokensMedios": 702
+    },
+    {
+      "ferramenta": "read_document",
+      "casos": 1,
+      "ok": 1,
+      "falha": 0,
+      "rede": 0,
+      "p50ms": 209,
+      "p95ms": 209,
+      "charsMedios": 1787,
+      "tokensMedios": 447
+    },
+    {
+      "ferramenta": "read_archived",
+      "casos": 1,
+      "ok": 1,
+      "falha": 0,
+      "rede": 0,
+      "p50ms": 6145,
+      "p95ms": 6145,
+      "charsMedios": 160,
+      "tokensMedios": 40
+    },
+    {
+      "ferramenta": "read_video",
+      "casos": 1,
+      "ok": 1,
+      "falha": 0,
+      "rede": 0,
+      "p50ms": 711,
+      "p95ms": 711,
+      "charsMedios": 823,
+      "tokensMedios": 206
+    },
+    {
+      "ferramenta": "diff_page",
+      "casos": 1,
+      "ok": 1,
+      "falha": 0,
+      "rede": 0,
+      "p50ms": 2,
+      "p95ms": 2,
+      "charsMedios": 244,
+      "tokensMedios": 61
+    }
+  ],
+  "casos": [
+    {
+      "ferramenta": "read_page",
+      "nome": "wikipedia pt (artigo longo)",
+      "status": "ok",
+      "ms": 533,
+      "chars": 5325,
+      "tokens": 1331,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "read_page",
+      "nome": "acentos em português (letra por letra)",
+      "status": "ok",
+      "ms": 151,
+      "chars": 3332,
+      "tokens": 833,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "read_page",
+      "nome": "read_page offset continua o documento",
+      "status": "ok",
+      "ms": 2,
+      "chars": 1868,
+      "tokens": 467,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "read_page",
+      "nome": "read_page offset alem do fim avisa e devolve ultima janela",
+      "status": "ok",
+      "ms": 77,
+      "chars": 345,
+      "tokens": 86,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "read_page",
+      "nome": "docs.python (codigo indentado)",
+      "status": "ok",
+      "ms": 190,
+      "chars": 5563,
+      "tokens": 1391,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "read_page",
+      "nome": "MDN (referencia)",
+      "status": "ok",
+      "ms": 125,
+      "chars": 4498,
+      "tokens": 1125,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "read_page",
+      "nome": "example.com (piso minimo)",
+      "status": "ok",
+      "ms": 1,
+      "chars": 225,
+      "tokens": 56,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "read_tables",
+      "nome": "read_tables (tabela grande, dados sem ruido)",
+      "status": "ok",
+      "ms": 443,
+      "chars": 4119,
+      "tokens": 1030,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "extract_faq",
+      "nome": "extract_faq (FAQ de produto)",
+      "status": "ok",
+      "ms": 3,
+      "chars": 166,
+      "tokens": 42,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "extract_page_info",
+      "nome": "extract_page_info (titulo e descricao)",
+      "status": "ok",
+      "ms": 7,
+      "chars": 354,
+      "tokens": 89,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "extract_links",
+      "nome": "extract_links (wiki)",
+      "status": "ok",
+      "ms": 21,
+      "chars": 1251,
+      "tokens": 313,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "read_multiple_pages",
+      "nome": "read_multiple_pages (2 URLs)",
+      "status": "ok",
+      "ms": 95,
+      "chars": 550,
+      "tokens": 138,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "find_on_page",
+      "nome": "find_on_page (busca literal)",
+      "status": "ok",
+      "ms": 3,
+      "chars": 2289,
+      "tokens": 572,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "find_relevant",
+      "nome": "find_relevant (trechos ranqueados)",
+      "status": "ok",
+      "ms": 13,
+      "chars": 1748,
+      "tokens": 437,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "find_relevant_multi",
+      "nome": "find_relevant_multi (duas fontes)",
+      "status": "ok",
+      "ms": 15,
+      "chars": 2196,
+      "tokens": 549,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "crawl_site",
+      "nome": "crawl_site (BFS de 2 paginas)",
+      "status": "ok",
+      "ms": 3,
+      "chars": 310,
+      "tokens": 78,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "discover_urls",
+      "nome": "discover_urls (sitemap ou fallback)",
+      "status": "ok",
+      "ms": 951,
+      "chars": 549,
+      "tokens": 137,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "read_json",
+      "nome": "read_json (API publica)",
+      "status": "ok",
+      "ms": 314,
+      "chars": 2433,
+      "tokens": 608,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "read_feed",
+      "nome": "read_feed (RSS)",
+      "status": "ok",
+      "ms": 140,
+      "chars": 514,
+      "tokens": 129,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "read_pdf",
+      "nome": "read_pdf (artigo do arXiv)",
+      "status": "ok",
+      "ms": 285,
+      "chars": 2806,
+      "tokens": 702,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "read_document",
+      "nome": "read_document (markdown cru)",
+      "status": "ok",
+      "ms": 209,
+      "chars": 1787,
+      "tokens": 447,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "read_archived",
+      "nome": "read_archived (web archive)",
+      "status": "ok",
+      "ms": 6145,
+      "chars": 160,
+      "tokens": 40,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "read_video",
+      "nome": "read_video (legenda do YouTube)",
+      "status": "ok",
+      "ms": 711,
+      "chars": 823,
+      "tokens": 206,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "diff_page",
+      "nome": "diff_page (primeira leitura ancora)",
+      "status": "ok",
+      "ms": 2,
+      "chars": 244,
+      "tokens": 61,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "read_page",
+      "nome": "SSRF: metadata do provedor bloqueada",
+      "status": "ok",
+      "ms": 1,
+      "chars": 64,
+      "tokens": 16,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "read_page",
+      "nome": "URL invalida devolve erro claro",
+      "status": "ok",
+      "ms": 1,
+      "chars": 52,
+      "tokens": 13,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "read_page",
+      "nome": "dominio inexistente devolve erro claro",
+      "status": "ok",
+      "ms": 15,
+      "chars": 75,
+      "tokens": 19,
+      "problemas": [],
+      "aviso": ""
+    },
+    {
+      "ferramenta": "read_page",
+      "nome": "404 devolve erro com status",
+      "status": "ok",
+      "ms": 38,
+      "chars": 80,
+      "tokens": 20,
+      "problemas": [],
+      "aviso": ""
+    }
+  ]
+}

@@ -43,3 +43,44 @@ services:
       # site de novo. Trabalho de fundo serial, com poucas URLs por rodada.
       - key: CACHE_WARMER
         value: "1"
+      # ---------------------------------------------------------------- #
+      # Tetos para o plano free (512 MB de RAM, 0,1 vCPU).                #
+      #                                                                    #
+      # Os PADROES do codigo (src/config.mjs) sao escolhidos para           #
+      # instancia paga: cache de 128 MB + 64 MB em transito + marcas ja     #
+      # passam dos 200 MB antes de contar o heap do Node, e o Render mata   #
+      # o processo em vez de esperar. Aqui os tetos descem para o que uma    #
+      # instância free segura com folga; ao subir de plano, remova-os e o    #
+      # codigo volta aos proprios padroes.                                  #
+      # ---------------------------------------------------------------- #
+      # Cache de paginas: 48 MB cabem ~350 paginas tipicas de 128 KB.
+      - key: CACHE_MAX_BYTES
+        value: "50331648"
+      - key: CACHE_MAX_ENTRIES
+        value: "200"
+      # Bytes em transito (downloads simultaneos) e o teto de vagas.
+      - key: OUTBOUND_MEMORY_BUDGET
+        value: "16777216"
+      - key: OUTBOUND_MAX_CONCURRENCY
+        value: "32"
+      - key: MAX_INFLIGHT_REQUESTS
+        value: "16"
+      # Fila curta de proposito: em 0,1 CPU, esperar 4 mil pedidos so esconde
+      # a fila do cliente. 503 cedo vale mais que timeout tarde.
+      - key: MAX_WAITING_REQUESTS
+        value: "128"
+      # Por host: um site lento nao pode tomar as 32 vagas sozinho.
+      - key: HOST_MAX_CONCURRENCY
+        value: "8"
+      # Deixado explicito porque e o que a IA recebe por chamada: 5.000
+      # caracteres (~1.250 tokens). O resto da pagina nao e perda — read_page
+      # aceita offset, e find_relevant cobre o documento inteiro.
+      - key: DEFAULT_MAX_CHARS
+        value: "5000"
+      # /metrics expia taxa, latencia, filas e RSS. Com o repo publico e uma
+      # URL conhecida, isso e mapa do servico para quem nao tem token.
+      - key: METRICS_PUBLIC
+        value: "0"
+      # SNAPSHOT_DIR de proposito: o disco do plano free e efemero (um
+      # redeploy limpa o diretorio), entao a persistencia so custa escrita sem
+      # proteger nada. As marcas do diff_page vivem na memoria.

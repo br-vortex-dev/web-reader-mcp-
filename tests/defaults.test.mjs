@@ -29,19 +29,22 @@ after(async () => {
   await fixture?.close();
 });
 
-test("o padrao de maxChars e 8000 e vale tambem no argumento omitido", async () => {
-  assert.equal(DEFAULT_MAX_CHARS, 8000, "DEFAULT_MAX_CHARS deve ser 8000");
+test("o padrao de maxChars e 5000 e vale tambem no argumento omitido", async () => {
+  // 5000 (era 8000): quem le a resposta e um modelo, e texto alem do corpo nao
+  // e conhecimento — sao tokens, tempo de decode e dinheiro. O resto do
+  // documento deixou de ser perda: `offset` continua a leitura.
+  assert.equal(DEFAULT_MAX_CHARS, 5000, "DEFAULT_MAX_CHARS deve ser 5000");
 
-  // O texto do fixture tem mais de 8000 caracteres: sem maxChars, o corte tem
-  // de acontecer exatamente em 8000. "exibidos" conta so o texto da pagina —
+  // O texto do fixture tem mais de 5000 caracteres: sem maxChars, o corte tem
+  // de acontecer exatamente em 5000. "exibidos" conta so o texto da pagina —
   // o aviso de truncamento vem depois e nao entra na conta.
   const r = await mcp.call("read_page", { url: `${fixture.url}/longa` });
   assert.equal(r.isError, false, r.text);
   const m = r.text.match(/Conteudo: (\d+) caracteres \(exibidos (\d+)\)/);
   assert.ok(m, `cabecalho inesperado: ${r.text.slice(0, 200)}`);
-  assert.ok(Number(m[1]) > 8000, `a pagina deveria passar de 8000 caracteres: ${m[1]}`);
-  assert.equal(Number(m[2]), 8000, `exibidos deve ser o corte exato, sem o aviso: ${m[2]}`);
-  assert.match(r.text, /conteudo truncado em 8000 caracteres/);
+  assert.ok(Number(m[1]) > 5000, `a pagina deveria passar de 5000 caracteres: ${m[1]}`);
+  assert.equal(Number(m[2]), 5000, `exibidos deve ser o corte exato, sem o aviso: ${m[2]}`);
+  assert.match(r.text, /conteudo truncado em 5000 caracteres/);
 });
 
 test("DEFAULT_MAX_CHARS nao pode passar do teto absoluto", () => {
@@ -63,7 +66,7 @@ test("o truncamento usa a constante exportada, nao um numero fixo", () => {
   assert.equal(truncated, true);
   assert.ok(text.length > DEFAULT_MAX_CHARS, "o aviso de truncamento entra no final");
   assert.equal(shown, DEFAULT_MAX_CHARS, "shown conta so o texto original entregue");
-  assert.match(text, /conteudo truncado em 8000 caracteres/);
+  assert.match(text, /conteudo truncado em 5000 caracteres/);
 });
 
 test("texto que cabe inteiro tambem informa shown", () => {

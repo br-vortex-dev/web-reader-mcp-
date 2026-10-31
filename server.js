@@ -8,20 +8,29 @@
  * - Protocolo MCP (stdio, JSON-RPC newline-delimited) implementado à mão.
  * - Parser de HTML → markdown também implementado à mão (tokenizer próprio).
  *
- * Ferramentas (13):
- *   read_page(url)               -> lê uma página e devolve título + conteúdo em markdown
- *   extract_links(url)           -> lista os links de uma página
- *   read_multiple_pages(urls)    -> lê várias páginas por chamada
- *   read_dynamic_page(url)       -> lê páginas que dependem de JavaScript (sem Playwright)
- *   read_video(url)              -> lê vídeo (metadados + capítulos + transcrição)
- *   read_pdf(url)                -> extrai o texto de um PDF (sem OCR)
- *   read_feed(url)               -> lê um feed RSS/Atom/JSON Feed
- *   read_json(url, path?)        -> lê uma resposta JSON de API pública
- *   find_on_page(url, query)     -> busca um termo na página, só os trechos
- *   find_relevant(url, query)    -> busca por assunto e ranqueia os trechos
- *   diff_page(url)               -> o que mudou na página desde a última leitura
- *   discover_urls(url)           -> descobre URLs do site (sitemap.xml ou links internos)
- *   crawl_site(url)              -> lê um site sozinho (BFS pelos links internos)
+ * Ferramentas (19) — a fonte da verdade e src/tool-schemas.mjs, travada por
+ * teste contra tests/snapshot/tools-list.json (mudar o catálogo sem atualizar o
+ * snapshot quebra a suíte; esta lista comentario nao tem teste, entao ela e
+ * resumo, nao especificacao):
+ *   leitura        read_page(url, maxChars?, offset?)   -> titulo + conteudo em markdown, em janelas
+ *                  read_multiple_pages(urls)            -> ate 30 paginas por chamada
+ *                  read_dynamic_page(url)               -> pagina de JavaScript, sem navegador
+ *                  read_pdf(url) / read_document(url)   -> PDF / DOCX, PPTX, EPUB (sem OCR)
+ *                  read_video(url, lang?)               -> metadados + capitulos + transcricao
+ *                  read_feed(url) / read_json(url, p?)  -> RSS/Atom/JSON Feed e API JSON
+ *                  read_archived(url, timestamp?)       -> captura do Internet Archive
+ *   recorte        find_on_page(url, query)             -> so os trechos que casam (literal ou regex)
+ *                  find_relevant(url, query)            -> trechos por assunto, com nota
+ *                  find_relevant_multi(urls, query)     -> a mesma busca em ate 8 fontes
+ *                  read_tables(url) / extract_faq(url)  -> tabelas como dado; perguntas e respostas
+ *                  extract_page_info(url)               -> cartao da pagina (barato, sem corpo)
+ *                  diff_page(url)                       -> o que mudou desde a ultima leitura
+ *   descoberta     extract_links(url)                   -> links da pagina (interno/externo)
+ *                  discover_urls(url)                   -> sitemap.xml ou links da home
+ *                  crawl_site(url)                      -> BFS pelos links internos
+ *
+ * Nao existe ferramenta de busca: a descobeca comeca de uma URL que voce tem.
+ * Ver docs/PLANO.md (F3) para o passo de pesquisa que o produto ainda nao tem.
  */
 
 import { SERVER_NAME, ALLOW_PRIVATE_HOSTS, SNAPSHOT_DIR } from "./src/config.mjs";

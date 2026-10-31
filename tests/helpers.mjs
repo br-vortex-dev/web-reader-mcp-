@@ -710,8 +710,37 @@ export async function startFixture({ robots = "regras" } = {}) {
       }
     }
 
-    // /longa -> pagina bem maior que o DEFAULT_MAX_CHARS (8000), para o teste do
-    // truncamento padrao: sem maxChars, o corte tem de acontecer em 8000.
+    // /para-privado -> redirect para um caminho que o robots.txt bloqueia
+    // (Disallow: /privado). Serve para provar que a permissao do caminho PEDIDO
+    // nao se herda no DESTINO: sem essa revalidacao, um 301 lido levaria o
+    // conteudo de uma pagina que o site disse para nao ler.
+    if (path === "/para-privado") {
+      res.writeHead(301, { location: "/privado/destino" });
+      res.end();
+      return;
+    }
+
+    // /so-query -> redirect que muda SÓ a query: cai no MESMO caminho com
+    // parametro de rastreio. A politica do robots.txt e por caminho, entao este
+    // caso nao pode bloquear nem revalidar: e o contra-teste da revalidacao
+    // pos-redirect (o fixture compara `req.url` inteira, entao o destino e uma
+    // rota propria, que devolve o marcador).
+    if (path === "/so-query") {
+      res.writeHead(302, { location: "/so-query?utm=campanha" });
+      res.end();
+      return;
+    }
+    if (path === "/so-query?utm=campanha") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        `<!DOCTYPE html><html><head><title>MARCADO-LIVRE-QUERY</title></head><body>` +
+          `<h1>MARCADO-LIVRE-QUERY</h1><p>Mesmo caminho do redirect, so a query mudou.</p></body></html>`
+      );
+      return;
+    }
+
+    // /longa -> pagina bem maior que o DEFAULT_MAX_CHARS, para o teste do
+    // truncamento padrao: sem maxChars, o corte tem de acontecer no padrao.
     if (path === "/longa") {
       const blocos = Array.from({ length: 120 }, (_, i) => `<p>Paragrafo ${i} com texto de enchimento para compor uma pagina longa o bastante.</p>`).join("");
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -2219,6 +2248,21 @@ ET
       return;
     }
 
+    // /tabela-com-imagem -> celula com icone (bandeira) antes do texto. A URL da
+    // imagem nao e dado: na Wikipedia cada linha de tabela levava ~120 caracteres
+    // de `![](https://thumb.wikimedia.org/...)` na frente do pais.
+    if (path === "/tabela-com-imagem") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Paises</title></head><body>" +
+          '<table><thead><tr><th>Pais</th><th>Populacao</th></tr></thead><tbody>' +
+          '<tr><td><img src="https://img.example.org/flags/br.svg" alt="BR"> Brasil</td><td>212</td></tr>' +
+          '<tr><td><a href="https://ex.org/in">India</a></td><td>1400</td></tr>' +
+          "</tbody></table></body></html>"
+      );
+      return;
+    }
+
     // /tabela-grande -> tres tabelas longas. Serve para provar que o corte por
     // maxChars sai com JSON valido e sem reserializar o documento a cada linha.
     if (path === "/tabela-grande") {
@@ -2489,6 +2533,13 @@ ET
         "content-type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
       });
       res.end("isto nao e um arquivo zip");
+      return;
+    }
+    // /doc/notas.txt -> texto puro servido como text/plain, o caso que o
+    // read_document recusava com "nao e DOCX" e o agente largava no meio.
+    if (path === "/doc/notas.txt") {
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.end("Notas da pesquisa\n\n- Node.js nasceu em 2009\n- MCP e JSON-RPC\n");
       return;
     }
 

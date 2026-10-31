@@ -891,9 +891,64 @@ export function truncate(text, maxChars, { dicaDeBusca = true } = {}) {
 }
 
 /**
+ * Posicao de corte que NAO parte um par surrogado ao meio.
+ *
+ * Recua quando a posicao cai entre os dois code units de um emoji. Como o fim
+ * de uma janela e o inicio da seguinte, as duas pontas usam a mesma regra e as
+ * janelas se encaixam sem buraco e sem duplicar caractere.
+ */
+function limiteDePar(texto, pos) {
+  if (pos <= 0 || pos >= texto.length) return pos;
+  const anterior = texto.charCodeAt(pos - 1);
+  const atual = texto.charCodeAt(pos);
+  if (anterior >= 0xd800 && anterior <= 0xdbff && atual >= 0xdc00 && atual <= 0xdfff) return pos - 1;
+  return pos;
+}
+
+/**
+ * Recorta uma JANELA do texto: [offset, offset + maxChars).
+ *
+ * Por que existe: com `maxChars` limitado a HARD_MAX_CHARS (25.000), uma
+ * pagina longa era literalmente inacessivel alem do teto -- o chamador via
+ * "truncado em 25000 de 180000" e nao tinha como chegar ao resto. A janela da
+ * continuidade (`proximo`) e o total, entao a leitura de um documento grande
+ * passa a ser um laco, nao um beco sem saida.
+ *
+ * O aviso diz quantos caracteres existem, qual a janela e qual `offset` usar em
+ * seguida. `shown` continua sendo o texto ORIGINAL entregue (sem o aviso), para
+ * nao contar o aviso como conteudo.
+ */
+export function janelaTexto(texto, offset, maxChars, { dicaDeBusca = true } = {}) {
+  const total = texto.length;
+  const inicio = limiteDePar(texto, Math.max(0, Math.min(total, Math.floor(Number(offset) || 0))));
+  // O tamanho da janela e o que o chamador pediu, sem piso inventado aqui: o
+  // clamp de 200..HARD_MAX_CHARS ja acontece na ferramenta (clampMaxChars), e
+  // repetir um piso nesta funcao faria um pedido de 100 caracteres devolver 200.
+  const pedida = Math.floor(Number(maxChars));
+  const fimBruto = Number.isFinite(pedida) && pedida > 0 ? Math.min(total, inicio + pedida) : total;
+  const fim = limiteDePar(texto, fimBruto);
+  const corpo = texto.slice(inicio, fim);
+  const truncated = fim < total;
+  if (!truncated) return { text: corpo, truncated: false, shown: corpo.length, inicio, fim, total, proximo: null };
+  const conselhos =
+    `Para continuar a leitura, repita com offset=${fim}` +
+    (!(pedida >= HARD_MAX_CHARS) ? `; para receber mais de uma vez, maxChars ate ${HARD_MAX_CHARS}` : "") +
+    (dicaDeBusca ? "; para achar um termo especifico, find_on_page e find_relevant cobrem a pagina inteira" : "");
+  return {
+    text: corpo + `\n\n[... janela ${inicio}-${fim} de ${total} caracteres. ${conselhos} ...]`,
+    truncated: true,
+    shown: corpo.length,
+    inicio,
+    fim,
+    total,
+    proximo: fim,
+  };
+}
+
+/**
  * Formata o resultado final de leitura.
  */
-export function formatReadResult({ finalUrl, meta, text, truncated, shown, fullLength, extraLabel }) {
+export function formatReadResult({ finalUrl, meta, text, truncated, shown, fullLength, extraLabel, janela = null }) {
   const lines = [];
   lines.push(`# ${meta.title || "(sem título)"}`);
   lines.push(`URL: ${finalUrl}`);
@@ -903,7 +958,11 @@ export function formatReadResult({ finalUrl, meta, text, truncated, shown, fullL
   if (meta.published) lines.push(`Publicado: ${meta.published}`);
   lines.push(
     `Conteudo: ${fullLength} caracteres` +
-      (truncated ? ` (exibidos ${shown})` : "")
+      (janela
+        ? ` (janela ${janela.inicio}-${janela.fim})`
+        : truncated
+        ? ` (exibidos ${shown})`
+        : "")
   );
   lines.push("");
   lines.push(text);
@@ -936,16 +995,20 @@ export function isConteudoBruto(contentType, html) {
 /**
  * Formata um conteúdo cru (texto puro/XML) para retorno.
  */
-export function conteudoBrutoResult(html, finalUrl, maxChars) {
+export function conteudoBrutoResult(html, finalUrl, maxChars, offset = 0) {
   const texto = html.indexOf("\r") === -1 ? html : html.replace(/\r\n?/g, "\n");
-  const { text, truncated, shown } = truncate(texto, maxChars);
+  // O offset vale aqui tambem: texto puro de API/log e justamente o que passa
+  // do teto de uma leitura, e "truncado, nao ha como continuar" era um beco.
+  const janela = Number(offset) > 0 ? janelaTexto(texto, offset, maxChars, { dicaDeBusca: false }) : null;
+  const recorte = janela || truncate(texto, maxChars);
   return formatReadResult({
     finalUrl,
     meta: extractMeta(html),
-    text,
-    truncated,
-    shown,
+    text: recorte.text,
+    truncated: recorte.truncated,
+    shown: recorte.shown,
     fullLength: texto.length,
+    janela: janela ? { inicio: janela.inicio, fim: janela.fim } : null,
     extraLabel: "Conteúdo de texto puro/XML (sem conversão para markdown)",
   });
 }
@@ -1085,8 +1148,36 @@ async function buscarEAquecer(url, { timeoutMs, signal, retries, revalidacao = f
   // entrar no cache (mesmo efeito de antes, só sem somar as duas latências).
   await robotsEmCurso;
 
+  // Redirect nao herda a permissao do caminho pedido. O robots.txt e checado
+  // no DESTINO quando o destino mudou de origem ou de caminho: sem isso, um
+  // 301 de um caminho permitido para um caminho com Disallow: era lido e
+  // cacheado como se tivesse permissao (o SSRF ja e revalidado a cada salto,
+  // em buscarComRedirects; o robots nao era).
+  //
+  // Mudanca so de query (utm, ?ref) nao revalida: a politica do robots.txt e
+  // por caminho, e recarregar a mesma origem por causa de utm seria custo sem
+  // ganho de seguranca.
+  const destino = payload.finalUrl;
+  if (destino && !mesmoOrigemEPath(url, destino)) {
+    await checarRobots(destino);
+  }
+
   // Gravação no cache (com a transformação opcional do PDF, quando houver).
   return guardarNoCache({ cacheKey, payload, extrair });
+}
+
+/**
+ * Mesma origem e mesmo caminho (ignora query/hash)? Usado para saber se o
+ * redirect mudou de endereco sob a politica do robots.txt.
+ */
+function mesmoOrigemEPath(a, b) {
+  try {
+    const ua = new URL(a);
+    const ub = new URL(b);
+    return ua.origin === ub.origin && ua.pathname === ub.pathname;
+  } catch {
+    return false;
+  }
 }
 
 /**

@@ -8,7 +8,7 @@
       "idempotentHint": true,
       "openWorldHint": true
     },
-    "description": "Lê uma página web (GET) e devolve o conteúdo extraído em markdown: título, meta descrição e texto principal. Use para ler artigos, documentações, blogs, páginas de produto, etc.",
+    "description": "Lê uma página web (GET) e devolve o conteúdo extraído em markdown: título, meta descrição e texto principal. Use para ler artigos, documentações, blogs, páginas de produto, etc. Pagina maior que o teto da chamada nao e perda: use offset para continuar a leitura de onde parou.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -18,7 +18,11 @@
         },
         "maxChars": {
           "type": "number",
-          "description": "Máximo de caracteres do conteúdo retornado (padrão 8000, max 25000)"
+          "description": "Máximo de caracteres do conteúdo retornado (padrão 5000, max 25000)"
+        },
+        "offset": {
+          "type": "number",
+          "description": "Caracteres a pular no texto convertido (padrão 0). A resposta devolve a janela lida e o offset da seguinte, entao documento grande se le em pedacos sem perder nada. Para achar um termo especifico, find_relevant e mais barato que varrer janelas."
         },
         "timeoutMs": {
           "type": "number",
@@ -83,7 +87,7 @@
         },
         "maxChars": {
           "type": "number",
-          "description": "Máximo de caracteres por página (padrão 8000, max 25000)"
+          "description": "Máximo de caracteres por página (padrão 5000, max 25000)"
         },
         "timeoutMs": {
           "type": "number",
@@ -180,7 +184,7 @@
         },
         "maxChars": {
           "type": "number",
-          "description": "Máximo de caracteres do conteúdo retornado (padrão 8000, max 25000)"
+          "description": "Máximo de caracteres do conteúdo retornado (padrão 5000, max 25000)"
         },
         "timeoutMs": {
           "type": "number",
@@ -211,7 +215,7 @@
         },
         "maxChars": {
           "type": "number",
-          "description": "Máximo de caracteres da saída (padrão 8000, max 25000)"
+          "description": "Máximo de caracteres da saída (padrão 5000, max 25000)"
         },
         "lang": {
           "type": "string",
@@ -246,7 +250,7 @@
         },
         "maxChars": {
           "type": "number",
-          "description": "Máximo de caracteres do conteúdo retornado (padrão 8000, max 25000)"
+          "description": "Máximo de caracteres do conteúdo retornado (padrão 5000, max 25000)"
         },
         "timeoutMs": {
           "type": "number",
@@ -281,7 +285,7 @@
         },
         "maxChars": {
           "type": "number",
-          "description": "Máximo de caracteres da saída (padrão 8000, max 25000)"
+          "description": "Máximo de caracteres da saída (padrão 5000, max 25000)"
         },
         "timeoutMs": {
           "type": "number",
@@ -316,7 +320,7 @@
         },
         "maxChars": {
           "type": "number",
-          "description": "Máximo de caracteres da saída (padrão 8000, max 25000)"
+          "description": "Máximo de caracteres da saída (padrão 5000, max 25000)"
         },
         "timeoutMs": {
           "type": "number",
@@ -367,7 +371,7 @@
         },
         "maxChars": {
           "type": "number",
-          "description": "Teto de caracteres da resposta (padrão 8000, max 25000)"
+          "description": "Teto de caracteres da resposta (padrão 5000, max 25000)"
         },
         "timeoutMs": {
           "type": "number",
@@ -407,7 +411,7 @@
         },
         "maxChars": {
           "type": "number",
-          "description": "Teto de caracteres da resposta (padrão 8000, max 25000)"
+          "description": "Teto de caracteres da resposta (padrão 5000, max 25000)"
         },
         "timeoutMs": {
           "type": "number",
@@ -454,7 +458,7 @@
         },
         "maxChars": {
           "type": "number",
-          "description": "Teto de caracteres da resposta (padrão 8000, max 25000)"
+          "description": "Teto de caracteres da resposta (padrão 5000, max 25000)"
         },
         "timeoutMs": {
           "type": "number",
@@ -521,7 +525,7 @@
         },
         "maxChars": {
           "type": "number",
-          "description": "Máximo de caracteres do JSON retornado (padrão 8000, max 25000)"
+          "description": "Máximo de caracteres do JSON retornado (padrão 5000, max 25000)"
         },
         "timeoutMs": {
           "type": "number",
@@ -556,7 +560,7 @@
         },
         "maxChars": {
           "type": "number",
-          "description": "Máximo de caracteres da saída (padrão 8000, max 25000)"
+          "description": "Máximo de caracteres da saída (padrão 5000, max 25000)"
         },
         "timeoutMs": {
           "type": "number",
@@ -591,7 +595,7 @@
         },
         "maxChars": {
           "type": "number",
-          "description": "Máximo de caracteres da saída (padrão 8000, max 25000)"
+          "description": "Máximo de caracteres da saída (padrão 5000, max 25000)"
         },
         "timeoutMs": {
           "type": "number",
@@ -622,7 +626,7 @@
         },
         "maxChars": {
           "type": "number",
-          "description": "Máximo de caracteres do texto retornado (padrão 8000, max 25000)"
+          "description": "Máximo de caracteres do texto retornado (padrão 5000, max 25000)"
         },
         "timeoutMs": {
           "type": "number",
@@ -657,7 +661,7 @@
         },
         "maxChars": {
           "type": "number",
-          "description": "Máximo de caracteres do diff retornado (padrão 8000, max 25000)"
+          "description": "Máximo de caracteres do diff retornado (padrão 5000, max 25000)"
         },
         "timeoutMs": {
           "type": "number",

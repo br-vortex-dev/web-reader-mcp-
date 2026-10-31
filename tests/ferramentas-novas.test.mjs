@@ -209,6 +209,47 @@ test("read_tables corta por caracteres sem quebrar o JSON", async () => {
   assert.match(r.text, new RegExp(`Linhas omitidas: ${90 - exibidas} `));
 });
 
+test("read_tables devolve cada linha de dados em UMA linha do JSON", async () => {
+  // `JSON.stringify(..., null, 2)` punha cada CELULA na sua linha. Numa tabela
+  // real isso mais que dobra o texto devolvido ao modelo — e o teto de
+  // `maxChars` passava a contar indentacao em vez de dados.
+  const r = await mcp.call("read_tables", { url: `${fixture.url}/tabelas` });
+  const bloco = /```json\n([\s\S]*?)\n```/.exec(r.text);
+  assert.ok(bloco, `resposta sem bloco JSON:\n${r.text}`);
+  assert.match(bloco[1], /\["Caneta","2"\]/, "a linha de dados nao saiu em uma linha so");
+  assert.match(bloco[1], /"colunas": \["Produto","Preco"\]/, "o cabecalho nao saiu em uma linha so");
+  assert.ok(Array.isArray(JSON.parse(bloco[1])), "o JSON compacto precisa continuar valido");
+});
+
+test("read_tables descarta a URL do icone, mas guarda o texto da celula", async () => {
+  const r = await mcp.call("read_tables", { url: `${fixture.url}/tabela-com-imagem` });
+  assert.equal(r.isError, false);
+  const tabelas = jsonDaResposta(r.text);
+  assert.deepEqual(tabelas[0].colunas, ["Pais", "Populacao"]);
+  // O alt da bandeira fica; o endereco do SVG, nao.
+  assert.deepEqual(tabelas[0].linhas[0][0], "BR Brasil");
+  assert.doesNotMatch(r.text, /img\.example\.org/, "URL de imagem vazando na celula");
+  // Link continua link: o texto da ancora e o dado, o href e o que o modelo quer citar.
+  assert.match(tabelas[0].linhas[1][0], /India/);
+});
+
+test("read_document le texto puro em vez de recusar o arquivo", async () => {
+  // `.txt`, `.md` e `.csv` chegam como `text/plain` (GitHub, action=raw). Antes
+  // a ferramenta respondia "nao e DOCX" e o agente parava sem ler o que podia.
+  const r = await mcp.call("read_document", { url: `${fixture.url}/doc/notas.txt` });
+  assert.equal(r.isError, false);
+  assert.match(r.text, /Formato: texto puro/);
+  assert.match(r.text, /Node\.js nasceu em 2009/);
+});
+
+test("read_document diz qual ferramenta usar quando o formato nao e dele", async () => {
+  const r = await mcp.call("read_document", { url: `${fixture.url}/doc/falso.docx` });
+  assert.equal(r.isError, false);
+  assert.match(r.text, /Nao foi possivel extrair o texto/);
+  assert.match(r.text, /read_page/, "o erro precisa apontar a ferramenta certa");
+  assert.match(r.text, /read_pdf/);
+});
+
 test("read_tables aceita cabecalho mais curto que as linhas de dados", async () => {
   const r = await mcp.call("read_tables", { url: `${fixture.url}/tabela-cabecalho-curto` });
   assert.equal(r.isError, false);

@@ -88,7 +88,7 @@ caractere (`48`, `57`).
 
 | Ferramenta                  | O que faz                                                                               |
 | --------------------------- | --------------------------------------------------------------------------------------- |
-| `read_page(url)`            | Lê uma página e devolve título, meta descrição e o conteúdo em markdown                 |
+| `read_page(url)`            | Lê uma página e devolve título, meta descrição e o conteúdo em markdown; `offset` continua a leitura de onde parou |
 | `extract_links(url)`        | Lista os links da página (texto + URL absoluta, marca interno/externo)                  |
 | `read_multiple_pages(urls)` | Lê até 30 páginas por chamada (em lotes paralelos), com status por URL                  |
 | `read_dynamic_page(url)`    | Lê páginas que dependem de JavaScript extraindo os dados embutidos no HTML (sem navegador) |
@@ -100,10 +100,10 @@ caractere (`48`, `57`).
 | `find_relevant(url, query)` | Busca por **assunto** e devolve os trechos mais relevantes, com nota e seção (acento/plural tolerados) |
 | `find_relevant_multi(urls, query)` | A mesma busca em até 8 páginas, com ranking global e até `maxPorFonte` trechos por página |
 | `extract_page_info(url)`    | Cartão da página: título, descrição, autor, datas, idioma, site, canônica e dados estruturados |
-| `read_tables(url)`          | Todas as tabelas da página em JSON (colunas + linhas), com `maxTabelas`/`maxLinhas`/`maxChars` |
+| `read_tables(url)`          | Todas as tabelas da página em JSON (colunas + linhas), com `maxTabelas`/`maxLinhas`/`maxChars`; uma linha de dados por linha de JSON, sem URL de ícone na célula |
 | `extract_faq(url)`          | Perguntas frequentes (JSON-LD `FAQPage` + seção visível), sem repetir pergunta              |
 | `read_archived(url, timestamp?)` | Lê a captura mais recente (ou de uma data) no Internet Archive                        |
-| `read_document(url)`        | Extrai texto, metadados e estrutura de DOCX, PPTX e EPUB (zero dependência)              |
+| `read_document(url)`        | Extrai texto, metadados e estrutura de DOCX, PPTX e EPUB (zero dependência); texto puro (`.txt`, `.md`, `.csv`) também é documento |
 | `diff_page(url)`            | Compara com a leitura anterior e devolve só o que mudou (linhas + e -)                  |
 | `discover_urls(url)`        | Descobre as URLs de um site pelo sitemap.xml (ou links internos da home)                |
 | `crawl_site(url)`           | Varre um site sozinho: lê a URL inicial e segue os links internos (BFS), até 30 páginas |
@@ -120,7 +120,7 @@ A suíte também roda sozinha em cada push e em cada PR (`.github/workflows/ci.y
 Node 18 e 22 — o piso declarado em `engines` e o que corre no Render), depois do
 lint de imports. Não há `npm install`: o CI só precisa do Node.
 
-Roda os arquivos de `tests/` (47 arquivos, 577 testes, ~1 min, sem rede na maioria):
+Roda os arquivos de `tests/` (49 arquivos, 597 testes, ~1,5 min, sem rede na maioria):
 
 | Arquivo | O que cobre |
 | --- | --- |
@@ -137,7 +137,7 @@ Roda os arquivos de `tests/` (47 arquivos, 577 testes, ~1 min, sem rede na maior
 | `tests/revalidacao.test.mjs` | **revalidação condicional**: `304` reaquece a entrada sem baixar o corpo de novo (contador no `/health`), servidor sem `ETag` volta a baixar (sem regressão) |
 | `tests/memo.test.mjs` | **memoização da conversão**: acerto de cache reaproveita, conteúdo novo reconverte, `MEMO_CONVERSAO=0` desliga, ferramentas compartilham o memo do mesmo payload |
 | `tests/campo-fixes.test.mjs` | regressões dos bugs encontrados na rodada de campo (fidelidade de conteúdo, charset, tabelas) |
-| `tests/defaults.test.mjs` | trava os padrões de leitura: `maxChars` 8000, `MAX_REDIRECTS` 5 e `DEFAULT_TIMEOUT_MS` 8000 |
+| `tests/defaults.test.mjs` | trava os padrões de leitura: `maxChars` 5000, `MAX_REDIRECTS` 5 e `DEFAULT_TIMEOUT_MS` 8000 |
 | `tests/crawl.test.mjs` | `crawl_site` com a URL inicial bloqueada devolve `isError`; crawl parcial resume os motivos das falhas |
 | `tests/internal-api.test.mjs` | busca automática de `/api/...` do `read_page`: teto de candidatos, dedupe, priorização e orçamento de tempo |
 | `tests/dynamic.test.mjs` | `read_dynamic_page`: cabeçalho aparece uma única vez, sem perder informação |
@@ -163,6 +163,8 @@ Roda os arquivos de `tests/` (47 arquivos, 577 testes, ~1 min, sem rede na maior
 | `tests/tools-list.test.mjs` | `tools/list` bate com o snapshot em `tests/snapshot/tools-list.json` (JSON exato) |
 | `tests/polimento.test.mjs` | catálogo com `title`/`annotations`, IPv4 traduzido (`::ffff:0:a.b.c.d`) bloqueado sem ecoar o IP, credenciais recusadas sem ecoar a senha, guarda de regex e contagem de ocorrências do `find_on_page`, `diff_page` (marca truncada, URL com teto no cabeçalho, aviso da janela de 64 KB já na primeira leitura e corte que não parte emoji no meio), `link` alternate do Atom, título com `>` e PDF com `/Encrypt`, além do HTTP sem token que não sobe |
 | `tests/golden.test.mjs` | `htmlToMarkdown` bate com os 20 golden files em `tests/golden/` (saída byte a byte) |
+| `tests/janela.test.mjs` | a janela de leitura do `read_page`: `offset` no meio do documento, continuidade pelo `proximo`, offset além do fim devolve a última janela válida, e `offset=0` sai byte-idêntico à resposta antiga |
+| `tests/sem-segredos.test.mjs` | a cerca de segredo: nenhum valor literal de credencial em arquivo rastreado, com controle positivo e negativo (cerca que não corta nada é pior que nenhuma cerca) |
 | `tests/helpers.mjs` | infraestrutura compartilhada: servidor de fixture local e cliente MCP para os testes |
 
 Cada teste sobe o servidor MCP de verdade (`--http`) numa porta livre, mais um
@@ -204,6 +206,35 @@ npm run bench     # latência de leitura em 5 sites (3 leituras cada)
 npm run bench:20  # 20 sites em 2 chamadas paralelas de read_multiple_pages
 ```
 
+### Medir qualidade, custo de contexto e cold start
+
+Latência responde "quanto tempo". Estes três respondem o resto:
+
+```bash
+npm run test:avaliacao              # 28 casos de CONTEUDO contra o servidor local (stdio)
+npm run test:avaliacao -- --base https://SEU-APP.onrender.com   # no deploy (usa LIVE_TEST_TOKEN do ambiente)
+npm run test:avaliacao -- --rodadas 2 --caso read_page          # 2 passadas, so uma ferramenta
+
+npm run verificar:segredos          # arvore de trabalho (a suite ja roda isto em cada push)
+npm run verificar:segredos -- --historico
+
+LIVE_TEST_TOKEN=... node scripts/mede-cold-start.mjs https://SEU-APP.onrender.com
+```
+
+- **`scripts/avaliacao.mjs`** declara, por caso, o que **precisa** aparecer no texto, o que
+  **não** pode aparecer (navegação, cookie banner, markup vazando) e o piso de corpo útil.
+  Roda em ~10 s, grava `dev/avaliacao/baseline-AAAA-MM-DD.json` e compara sozinha com a
+  baseline do dia anterior. É ela que mostra quando uma "melhoria" entregou menos texto certo.
+- **`scripts/verifica-segredos.mjs`** é a cerca que teria impedido o token de produção que
+  morou 10 dias no histórico deste repo: prefixos de provedor + entropia em linha de
+  credencial, com lista de permitidos que exige motivo escrito. O modo `--historico` grava
+  baseline **só com hash** do valor — um arquivo que registrasse segredos para "proteger" o
+  repo seria o vazamento mais criativo possível.
+- **`scripts/mede-cold-start.mjs`** é o número que falta: para o serviço por ≥ 16 min, mede a
+  1ª `read_page` (fria), uma URL diferente com a instância já acordada (separa o boot da
+  leitura) e a mesma URL (quente), e descarta a amostra que respondeu rápido demais — isso
+  significa que a instância não estava dormindo e a medição seria mentira.
+
 ### Rodada de campo (relatórios)
 
 `docs/RELATORIO-CAMPO.md` é o resultado de 70 casos contra a web pública real, e
@@ -211,6 +242,14 @@ npm run bench:20  # 20 sites em 2 chamadas paralelas de read_multiple_pages
 foi corrigido (um commit por bug, com regressão em `tests/campo-fixes.test.mjs`).
 Ficaram fora do README porque são evidência de uma rodada, não documentação do
 produto — mas são a origem de várias decisões descritas aqui.
+
+### Planos (o que fazer depois disto)
+
+`docs/PLANO.md` é o **plano operativo**: as metas de latência por ferramenta, a lista de
+lacunas das 19 ferramentas (o que falta para a IA usar cada uma sem manual), a decisão sobre
+descoberta/busca e o custo de cada passo. Ele assume o uso real do projeto — uma instância no
+Render chamada pelo backend de um site de IA. `docs/PLANO-ESCALA-30K.md` está **arquivado**:
+responde "e se fossem 30 mil simultâneos?", que não é o caso de hoje.
 
 ## Como usar no WorkBuddy
 
@@ -271,12 +310,13 @@ web-reader-mcp/
 ├── .gitignore
 ├── README.md
 ├── LICENSE            <- MIT
-├── docs/              <- relatorios da rodada de campo na web real
+├── docs/              <- plano operativo, planos arquivados e relatorios da rodada de campo
 ├── tests/             <- testes automatizados (node:test, sem dependencias)
 ├── dev/               <- material de desenvolvimento (nao e produto)
 │   ├── campo/         <- bateria de campo: driver + saidas brutas de 70 casos
 │   └── load/          <- harness de carga e script k6
-└── scripts/           <- clientes MCP manuais (smoke-test, live-test, stress-peso, benchmarks)
+└── scripts/           <- clientes MCP manuais (smoke-test, live-test, stress-peso, benchmarks,
+                        avaliacao, mede-cold-start, verifica-segredos)
 ```
 
 O `.gitignore` já cobre `node_modules/`, `.env`, logs e arquivos de editor. Se um
@@ -592,7 +632,7 @@ Todas são opcionais menos `MCP_AUTH_TOKEN` (que é obrigatória no modo HTTP). 
 | `DEFAULT_TIMEOUT_MS` | `8000` | Timeout padrão de cada requisição HTTP. |
 | `DNS_TIMEOUT_MS` | `5000` | Timeout da resolução de DNS na validação de host (0,5 s–30 s). Passado disso, a resolução é abandonada em vez de segurar a leitura. |
 | `MULTI_MAX_TOTAL_CHARS` | `250000` | Teto da soma das seções em `read_multiple_pages`. |
-| `DEFAULT_MAX_CHARS` | `8000` | Padrão de `maxChars` das ferramentas. |
+| `DEFAULT_MAX_CHARS` | `5000` | Padrão de `maxChars` das ferramentas — é a alavanca de custo: quem lê a resposta é um modelo, e texto a mais é token, tempo de decode e dinheiro. Ajustável por ambiente. Com `offset` no `read_page`, o resto do documento deixou de ser perda. |
 | `MAX_INFLIGHT_REQUESTS` | `128` | Quantas requisições são processadas ao mesmo tempo. Calibrado pelo **joelho da curva de capacidade** (~64 no hardware de referência). **Aumentar não aumenta a vazão** — só a fila. |
 | `BROTLI_QUALITY` | `4` | Qualidade do brotli na resposta do `/mcp`. O padrão do Node é **11**, o mais caro e **síncrono** (segura o event loop): medido num corpo de `tools/list`, **17,3 ms** por requisição em q11 contra **0,68 ms** em q4 — 25x menos CPU por 10 bytes a mais na saída. Suba para `11` só se quiser o byte a menos. |
 | `COMPRESSAO_CACHE_ENTRIES` | `64` | Teto do cache de compressão: guarda a versão comprimida de um corpo que se repete (a chave é o sha256 do corpo). `tools/list` e `initialize` são constantes, então a partir da segunda chamada a compressão é servida pronta (**0,12 ms** contra 16,4 ms). `0` desliga. |
@@ -887,14 +927,27 @@ para esgotar a memória só mandando valores de `x-forwarded-for` sempre diferen
 
 ### Custos e cuidados no Render
 
-- **Plano free dorme** após 15 min sem uso: a 1ª chamada leva ~30-50s (cold start).  
+- **Plano free dorme** após 15 min sem uso, e a 1ª chamada paga o cold start. O tamanho dele é
+  **divergente nas fontes deste repositório**: 10-15 s (comentário de
+  `.github/workflows/keep-alive.yml`), ~30-50 s (nota de memória do projeto) e ~1 min
+  (`docs/PLANO-ESCALA-30K.md`). Ninguém mediu — a **F0 do `docs/PLANO.md`** entrega o número,
+  porque ele é o item mais caro da latência de uma resposta.  
   Pra produto, use o plano pago (evita dormir e dá mais RAM).
 - **30 URLs por chamada**, em lotes de 32 (`FETCH_CONCURRENCY`): pesquisa rápida
   sem estourar memória.
-- **Orçamento de memória no plano free (512 MB)** — os tetos foram escolhidos
-  para caber com folga:
-  - cache: `CACHE_MAX_BYTES` (128 MB) — é o teto real; a contagem de 512 entradas
-    é o segundo teto.
+- **Orçamento de memória no plano free (512 MB)** — os tetos são escolhas, não medidas:
+  - cache: `CACHE_MAX_BYTES` (128 MB) é o teto real; a contagem de 512 entradas é o segundo
+    teto. A ele se somam `OUTBOUND_MEMORY_BUDGET` (64 MB de bytes **em trânsito**) e as marcas
+    do `diff_page` (8 MB) — **~200 MB de tetos**, não 200 MB garantidos: o cache raramente
+    enche, e o orçamento de saída só conta o que está sendo baixado agora.
+  - Os validadores de `If-None-Match`/`If-Modified-Since` **não somam mais uma cópia**: o mapa
+    guarda a **referência** ao payload que já está no cache (para restaurá-lo num `304`), com
+    teto próprio de 32 MB. Enquanto a entrada vive nos dois lugares, o bytes são os mesmos; o
+    custo real aparece quando o cache despeja a página e o validador ainda a segura — por isso
+    o teto existe, e por isso ele não entra numa soma de "dados retidos".
+  - Os padrões do código são pensados para instância paga. No plano free o `render.yaml` já
+    fixa tetos menores (cache 48 MB, 200 entradas, 16 MB em trânsito, admission 16/128) — a
+    lista e o porquê estão na F0 de `docs/PLANO.md`.
   - download por requisição: `MAX_RESPONSE_BYTES` (5 MB), lido em **streaming**
     com corte (não carrega a resposta inteira antes de conferir).
   - pico simultâneo: 32 requisições em paralelo × 5 MB = 160 MB transitórios.
@@ -1132,7 +1185,7 @@ Se a URL for HTML, as duas explicam e apontam a ferramenta certa — nunca devol
   termos apareceram ou a melhor nota é fraca. Em página gigante vale a mesma
   regra do `find_on_page`: sem acerto na frente convertida, a página é convertida
   inteira antes do "não achei"; com acerto, avisa que o resto não foi coberto.
-  A resposta tem teto de caracteres (`maxChars`, padrão 8.000) e o recorte de um
+  A resposta tem teto de caracteres (`maxChars`, padrão 5.000) e o recorte de um
   trecho nunca parte um emoji nem deixa uma cerca de código aberta.
   **Repetição é instantânea**: a resposta de uma consulta fica guardada junto da
   página em cache (mesma `query` + mesmo `maxTrechos`); a página grande também
@@ -1174,7 +1227,7 @@ leitura inteira quando só precisa de um campo, uma tabela ou uma pergunta.
   (`maxPorFonte`, padrão 2): uma página excepcional não soterra as outras. URL
   repetida (mesma chave canônica) é lida uma vez; URL que falha entra nos
   avisos e **não** derruba as demais. Teto de 20 trechos por chamada e teto de
-  caracteres (`maxChars`, padrão 8.000) para a resposta inteira.
+  caracteres (`maxChars`, padrão 5.000) para a resposta inteira.
 - **`extract_page_info(url)`** — o cartão da página: título, descrição, autor,
   datas de publicação/modificação, idioma, nome do site, URL canônica e os
   tipos de dados estruturados. É a chamada barata para decidir se vale ler o
@@ -1277,7 +1330,10 @@ vazia"**. O contrato é:
 ## Limitações conhecidas
 
 - Páginas atrás de login não funcionam (o fetch é anônimo).
-- O conteúdo é truncado em **8000 caracteres** por padrão (ajustável via `maxChars`, teto de 25000).
+- O conteúdo é truncado em **5000 caracteres** por padrão (ajustável via `maxChars`, teto de
+  25000). O `read_page` aceita `offset`: o aviso diz quantos caracteres existem, qual janela
+  foi entregue e qual `offset` usar para continuar, então ler um documento longo é um laço, não
+  um corte sem saída.
 - Sites com proteção anti-bot muito agressiva podem barrar a requisição.
 - **DNS rebinding:** a janela entre resolver o nome (para checar se é
   endereço interno) e conectar está **fechada**: a conexão sai por

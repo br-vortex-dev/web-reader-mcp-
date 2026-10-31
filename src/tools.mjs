@@ -45,6 +45,7 @@ import {
   clampMaxChars,
   clampTimeoutMs,
   truncate,
+  janelaTexto,
   formatReadResult,
   ensureHtml,
   isConteudoBruto,
@@ -678,15 +679,30 @@ function markdownDaPagina(payload) {
 
 /**
  * Lê uma página web e devolve o conteúdo extraído em markdown.
+ *
+ * `offset` abre uma JANELA de leitura: `[offset, offset + maxChars)`. Existe por
+ * causa de um teto que era um beco sem saida: `HARD_MAX_CHARS` (25.000) e o
+ * maximo que uma chamada devolve, entao uma pagina de 180.000 caracteres ficava
+ * intravesgavel depois do teto -- o aviso dizia "truncado" e nao havia o que
+ * fazer. Com a janela, a resposta traz o `offset` seguinte e a leitura de um
+ * documento grande vira um laco.
  */
 export async function toolReadPage(args = {}) {
   const parsed = validateHttpUrl(args.url);
   const maxChars = clampMaxChars(args.maxChars);
   const timeoutMs = clampTimeoutMs(args.timeoutMs);
+  // O offset e em caracteres do TEXTO convertido (a mesma conta do cabecalho
+  // `Conteudo:`), nao de bytes. Teto: 10 milhoes -- ninguem le pagina maior que
+  // isso, e um lixo aqui nao pode virar pedido absurdo de download.
+  const offset = inteiroOuPadrao(args.offset, 0, 0, 10_000_000);
+  // O que a leitura precisa ter em texto e a janela inteira, nao so maxChars:
+  // baixar/converter ate offset+maxChars e o que faz o offset pedir a pagina
+  // certa em vez de chegar cortado no meio do caminho.
+  const alcance = offset + maxChars;
   // `largoBytes` NÃO recebe MAX_RESPONSE_BYTES_DOCUMENTO: o read_page respeita
   // o teto duro do servidor (é o contrato que tests/parada-antecipada.mjs
   // trava). O read_dynamic_page, sim — ver abaixo.
-  const payload = await buscarComTetoInteligente(parsed, { maxChars, timeoutMs });
+  const payload = await buscarComTetoInteligente(parsed, { maxChars: alcance, timeoutMs });
   const { text: html, finalUrl, contentType } = payload;
   ensureHtml(contentType, html, finalUrl);
   // O placar do aquecedor só aceita página que ele consegue baixar inteira —
@@ -694,7 +710,7 @@ export async function toolReadPage(args = {}) {
   // fica de fora: não dá para saber se aquecer seria baixar para descartar.
   registrarPedidoQuente(parsed.href, payload);
   if (isConteudoBruto(contentType, html)) {
-    return conteudoBrutoResult(html, finalUrl, maxChars);
+    return conteudoBrutoResult(html, finalUrl, maxChars, offset);
   }
   const meta = metaMemo(payload);
   let markdown = markdownDaPagina(payload);
@@ -710,7 +726,6 @@ export async function toolReadPage(args = {}) {
       textoVisivel = comprimentoVisivel(markdown);
     }
   }
-  const { text, truncated, shown } = truncate(markdown, maxChars);
   // O aviso de "casca de JavaScript" disparava so com 0 caracteres, mas uma
   // pagina renderizada por JS quase sempre deixa migalhas — o <h1>, o link de
   // login. Medido em producao: 95 caracteres entregues como se fossem a pagina
@@ -723,7 +738,62 @@ export async function toolReadPage(args = {}) {
     markdown.trim().length === 0 || (continuaCurto && cascaDeJavaScript)
       ? `Aviso: conteudo estatico muito curto (${markdown.trim().length} caracteres) — a pagina provavelmente e renderizada por JavaScript. Tente read_dynamic_page.`
       : undefined;
-  return formatReadResult({ finalUrl, meta, text, truncated, shown, fullLength: fullLengthDe(payload, markdown), extraLabel });
+
+  // A conversao com parada antecipada so produz ate HARD_MAX_CHARS de texto.
+  // Uma janela que comeca depois disso precisa da pagina inteira convertida --
+  // mesmo desvio do find_on_page, que converte tudo antes de dizer "nao achei".
+  // Sem esse passo, o offset profundo devolveria uma janela vazia de uma
+  // conversao que nunca chegou la.
+  let total = markdown.length;
+  let sabemosOTotal = !markdownInterrompida(payload) && !payload.cortado;
+  // A janela encosta no fim do que foi convertido? Entao precisa da conversao
+  // inteira, senao o "fim" que ela vê é o fim da parada antecipada, e a
+  // resposta diria "acabou" sobre um texto que continua no site.
+  if (offset > 0 && offset + maxChars >= total && !sabemosOTotal) {
+    markdown = markdownCompleto(payload);
+    total = markdown.length;
+    sabemosOTotal = !payload.cortado;
+    textoVisivel = comprimentoVisivel(markdown);
+  }
+
+  const fullLength = sabemosOTotal ? total : `${total}+`;
+
+  if (offset > 0 && offset >= total) {
+    // Offset alem do que a leitura tem: nem corpo vazio silencioso, nem fingir
+    // que a pagina comeca ali. Devolve o total, a ultima janela valida e o
+    // motivo de nao haver mais (download cortado no teto, quando foi o caso).
+    const ultima = Math.max(0, total - maxChars);
+    return formatReadResult({
+      finalUrl,
+      meta,
+      text:
+        `AVISO: offset=${offset} esta alem do conteudo desta leitura (${total} caracteres).` +
+        (payload.cortado
+          ? ` O download foi cortado no teto de ${payload.bytes} bytes, entao pode haver mais texto no site.` +
+            ` Use find_relevant para achar um trecho, ou maxChars menor com offset=0.`
+          : ` A ultima janela valida comeca em offset=${ultima}.`) +
+        `\n\n${markdown.slice(Math.max(0, total - Math.min(total, maxChars)))}`,
+      truncated: false,
+      shown: Math.min(total, maxChars),
+      fullLength,
+      extraLabel,
+    });
+  }
+
+  const recorte =
+    offset > 0
+      ? janelaTexto(markdown, offset, maxChars)
+      : truncate(markdown, maxChars);
+  return formatReadResult({
+    finalUrl,
+    meta,
+    text: recorte.text,
+    truncated: recorte.truncated,
+    shown: recorte.shown,
+    fullLength,
+    extraLabel,
+    janela: recorte.inicio !== undefined ? { inicio: recorte.inicio, fim: recorte.fim } : null,
+  });
 }
 
 /**

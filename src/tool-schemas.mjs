@@ -19,6 +19,12 @@
  */
 
 // Definição das ferramentas (schema JSON).
+import { DEFAULT_MAX_CHARS, DEFAULT_TIMEOUT_MS, HARD_MAX_CHARS } from "./config.mjs";
+
+// Os padroes citados nas descricoes vem de src/config.mjs, nao de numero solto:
+// descritor com "padrão 8000" gravado em texto virava mentira silenciosa na
+// primeira mudanca de config, e a descricao e o que a IA le para escolher
+// ferramenta e tamanho de leitura.
 export const TOOLS = [
   {
     name: "read_page",
@@ -31,16 +37,24 @@ export const TOOLS = [
     },
     description:
       "Lê uma página web (GET) e devolve o conteúdo extraído em markdown: título, meta descrição e texto principal. " +
-      "Use para ler artigos, documentações, blogs, páginas de produto, etc.",
+      "Use para ler artigos, documentações, blogs, páginas de produto, etc. " +
+      "Pagina maior que o teto da chamada nao e perda: use offset para continuar a leitura de onde parou.",
     inputSchema: {
       type: "object",
       properties: {
         url: { type: "string", description: "URL completa (http/https) da página a ler" },
         maxChars: {
           type: "number",
-          description: "Máximo de caracteres do conteúdo retornado (padrão 8000, max 25000)",
+          description: "Máximo de caracteres do conteúdo retornado (padrão " + DEFAULT_MAX_CHARS + ", max " + HARD_MAX_CHARS + ")",
         },
-        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 8000)" },
+        offset: {
+          type: "number",
+          description:
+            "Caracteres a pular no texto convertido (padrão 0). A resposta devolve a janela lida e o " +
+            "offset da seguinte, entao documento grande se le em pedacos sem perder nada. " +
+            "Para achar um termo especifico, find_relevant e mais barato que varrer janelas.",
+        },
+        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão " + DEFAULT_TIMEOUT_MS + ")" },
       },
       required: ["url"],
     },
@@ -64,7 +78,7 @@ export const TOOLS = [
       properties: {
         url: { type: "string", description: "URL da página" },
         limit: { type: "number", description: "Quantidade máxima de links a listar (padrão 50, max 200)" },
-        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 8000)" },
+        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão " + DEFAULT_TIMEOUT_MS + ")" },
       },
       required: ["url"],
     },
@@ -93,11 +107,11 @@ export const TOOLS = [
         },
         maxChars: {
           type: "number",
-          description: "Máximo de caracteres por página (padrão 8000, max 25000)",
+          description: "Máximo de caracteres por página (padrão " + DEFAULT_MAX_CHARS + ", max " + HARD_MAX_CHARS + ")",
         },
         timeoutMs: {
           type: "number",
-          description: "Timeout de cada requisição em ms (padrão 8000); a chamada inteira tem prazo próprio",
+          description: "Timeout de cada requisição em ms (padrão " + DEFAULT_TIMEOUT_MS + "); a chamada inteira tem prazo próprio",
         },
       },
       required: ["urls"],
@@ -121,7 +135,7 @@ export const TOOLS = [
       properties: {
         url: { type: "string", description: "URL do site (ex.: https://exemplo.com)" },
         limit: { type: "number", description: "Quantidade máxima de URLs a listar (padrão 100, max 300)" },
-        timeoutMs: { type: "number", description: "Timeout por requisição em ms (padrão 8000)" },
+        timeoutMs: { type: "number", description: "Timeout por requisição em ms (padrão " + DEFAULT_TIMEOUT_MS + ")" },
       },
       required: ["url"],
     },
@@ -148,7 +162,7 @@ export const TOOLS = [
         url: { type: "string", description: "URL inicial (página ou home do site)" },
         maxPages: { type: "number", description: "Máximo de páginas a ler (padrão 10, max 30)" },
         maxChars: { type: "number", description: "Máximo de caracteres por página (padrão 2000)" },
-        timeoutMs: { type: "number", description: "Timeout por requisição em ms (padrão 8000)" },
+        timeoutMs: { type: "number", description: "Timeout por requisição em ms (padrão " + DEFAULT_TIMEOUT_MS + ")" },
       },
       required: ["url"],
     },
@@ -173,9 +187,9 @@ export const TOOLS = [
         url: { type: "string", description: "URL completa (http/https) da página a ler" },
         maxChars: {
           type: "number",
-          description: "Máximo de caracteres do conteúdo retornado (padrão 8000, max 25000)",
+          description: "Máximo de caracteres do conteúdo retornado (padrão " + DEFAULT_MAX_CHARS + ", max " + HARD_MAX_CHARS + ")",
         },
-        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 8000)" },
+        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão " + DEFAULT_TIMEOUT_MS + ")" },
       },
       required: ["url"],
     },
@@ -205,13 +219,13 @@ export const TOOLS = [
         },
         maxChars: {
           type: "number",
-          description: "Máximo de caracteres da saída (padrão 8000, max 25000)",
+          description: "Máximo de caracteres da saída (padrão " + DEFAULT_MAX_CHARS + ", max " + HARD_MAX_CHARS + ")",
         },
         lang: {
           type: "string",
           description: "Idioma preferido da legenda (ex.: pt, pt-BR, en). Sem ele, tenta pt-BR, pt, en",
         },
-        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 8000)" },
+        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão " + DEFAULT_TIMEOUT_MS + ")" },
       },
       required: ["url"],
     },
@@ -236,9 +250,9 @@ export const TOOLS = [
         url: { type: "string", description: "URL completa (http/https) do PDF" },
         maxChars: {
           type: "number",
-          description: "Máximo de caracteres do conteúdo retornado (padrão 8000, max 25000)",
+          description: "Máximo de caracteres do conteúdo retornado (padrão " + DEFAULT_MAX_CHARS + ", max " + HARD_MAX_CHARS + ")",
         },
-        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 8000)" },
+        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão " + DEFAULT_TIMEOUT_MS + ")" },
       },
       required: ["url"],
     },
@@ -263,9 +277,9 @@ export const TOOLS = [
         limit: { type: "number", description: "Quantidade máxima de itens a listar (padrão 20, max 100)" },
         maxChars: {
           type: "number",
-          description: "Máximo de caracteres da saída (padrão 8000, max 25000)",
+          description: "Máximo de caracteres da saída (padrão " + DEFAULT_MAX_CHARS + ", max " + HARD_MAX_CHARS + ")",
         },
-        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 8000)" },
+        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão " + DEFAULT_TIMEOUT_MS + ")" },
       },
       required: ["url"],
     },
@@ -295,9 +309,9 @@ export const TOOLS = [
         },
         maxChars: {
           type: "number",
-          description: "Máximo de caracteres da saída (padrão 8000, max 25000)",
+          description: "Máximo de caracteres da saída (padrão " + DEFAULT_MAX_CHARS + ", max " + HARD_MAX_CHARS + ")",
         },
-        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 8000)" },
+        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão " + DEFAULT_TIMEOUT_MS + ")" },
       },
       required: ["url"],
     },
@@ -325,8 +339,8 @@ export const TOOLS = [
         matchCase: { type: "boolean", description: "Diferencia maiúsculas de minúsculas (padrão false)" },
         maxHits: { type: "number", description: "Máximo de linhas com acerto a exibir (padrão 20, max 100)" },
         contexto: { type: "number", description: "Linhas de contexto em volta de cada acerto (padrão 1, max 5)" },
-        maxChars: { type: "number", description: "Teto de caracteres da resposta (padrão 8000, max 25000)" },
-        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 8000)" },
+        maxChars: { type: "number", description: "Teto de caracteres da resposta (padrão " + DEFAULT_MAX_CHARS + ", max " + HARD_MAX_CHARS + ")" },
+        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão " + DEFAULT_TIMEOUT_MS + ")" },
       },
       required: ["url", "query"],
     },
@@ -358,8 +372,8 @@ export const TOOLS = [
           type: "number",
           description: "Máximo de trechos devolvidos, do mais relevante para o menos (padrão 5, max 20)",
         },
-        maxChars: { type: "number", description: "Teto de caracteres da resposta (padrão 8000, max 25000)" },
-        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 8000)" },
+        maxChars: { type: "number", description: "Teto de caracteres da resposta (padrão " + DEFAULT_MAX_CHARS + ", max " + HARD_MAX_CHARS + ")" },
+        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão " + DEFAULT_TIMEOUT_MS + ")" },
       },
       required: ["url", "query"],
     },
@@ -398,8 +412,8 @@ export const TOOLS = [
           type: "number",
           description: "Máximo de trechos por página, para uma fonte não soterrar as outras (padrão 2, max 5)",
         },
-        maxChars: { type: "number", description: "Teto de caracteres da resposta (padrão 8000, max 25000)" },
-        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 8000)" },
+        maxChars: { type: "number", description: "Teto de caracteres da resposta (padrão " + DEFAULT_MAX_CHARS + ", max " + HARD_MAX_CHARS + ")" },
+        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão " + DEFAULT_TIMEOUT_MS + ")" },
       },
       required: ["urls", "query"],
     },
@@ -421,7 +435,7 @@ export const TOOLS = [
       type: "object",
       properties: {
         url: { type: "string", description: "URL completa (http/https) da página" },
-        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 8000)" },
+        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão " + DEFAULT_TIMEOUT_MS + ")" },
       },
       required: ["url"],
     },
@@ -447,9 +461,9 @@ export const TOOLS = [
         maxLinhas: { type: "number", description: "Máximo de linhas por tabela (padrão 50, max 200)" },
         maxChars: {
           type: "number",
-          description: "Máximo de caracteres do JSON retornado (padrão 8000, max 25000)",
+          description: "Máximo de caracteres do JSON retornado (padrão " + DEFAULT_MAX_CHARS + ", max " + HARD_MAX_CHARS + ")",
         },
-        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 8000)" },
+        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão " + DEFAULT_TIMEOUT_MS + ")" },
       },
       required: ["url"],
     },
@@ -474,9 +488,9 @@ export const TOOLS = [
         maxPerguntas: { type: "number", description: "Máximo de perguntas (padrão 15, max 50)" },
         maxChars: {
           type: "number",
-          description: "Máximo de caracteres da saída (padrão 8000, max 25000)",
+          description: "Máximo de caracteres da saída (padrão " + DEFAULT_MAX_CHARS + ", max " + HARD_MAX_CHARS + ")",
         },
-        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 8000)" },
+        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão " + DEFAULT_TIMEOUT_MS + ")" },
       },
       required: ["url"],
     },
@@ -504,7 +518,7 @@ export const TOOLS = [
         },
         maxChars: {
           type: "number",
-          description: "Máximo de caracteres da saída (padrão 8000, max 25000)",
+          description: "Máximo de caracteres da saída (padrão " + DEFAULT_MAX_CHARS + ", max " + HARD_MAX_CHARS + ")",
         },
         timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 20000)" },
       },
@@ -530,7 +544,7 @@ export const TOOLS = [
         url: { type: "string", description: "URL completa (http/https) do arquivo" },
         maxChars: {
           type: "number",
-          description: "Máximo de caracteres do texto retornado (padrão 8000, max 25000)",
+          description: "Máximo de caracteres do texto retornado (padrão " + DEFAULT_MAX_CHARS + ", max " + HARD_MAX_CHARS + ")",
         },
         timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 20000)" },
       },
@@ -563,9 +577,9 @@ export const TOOLS = [
         },
         maxChars: {
           type: "number",
-          description: "Máximo de caracteres do diff retornado (padrão 8000, max 25000)",
+          description: "Máximo de caracteres do diff retornado (padrão " + DEFAULT_MAX_CHARS + ", max " + HARD_MAX_CHARS + ")",
         },
-        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 8000)" },
+        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão " + DEFAULT_TIMEOUT_MS + ")" },
       },
       required: ["url"],
     },

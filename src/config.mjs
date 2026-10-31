@@ -46,7 +46,19 @@ export const DEFAULT_TIMEOUT_MS = clampEnv(process.env.DEFAULT_TIMEOUT_MS, 8000,
 
 // Tetos de saída de texto.
 export const HARD_MAX_CHARS = 25000;
-export const DEFAULT_MAX_CHARS = clampEnv(process.env.DEFAULT_MAX_CHARS, 8000, 200, HARD_MAX_CHARS);
+// Padrão de `maxChars`: 5.000, não 8.000 (o valor histórico).
+//
+// O motivo é o uso real: quem consome esta resposta e um modelo de linguagem.
+// Contexto de mais texto nao e mais conhecimento — e mais tokens, mais tempo de
+// decode e mais dinheiro, e a resposta da IA atrasa por chamada. Medido no
+// deploy: `read_page` com maxChars 8.000 devolve ~9.300 caracteres de corpo
+// (1,2-2,3 mil tokens) por chamada, e uma resposta tipica faz 4-8 chamadas.
+//
+// Cortar o padrao nao esconde nada: `offset` (read_page) continua a leitura de
+// onde parou, e `find_relevant`/`find_on_page` cobrem a pagina inteira sem
+// depender do teto da chamada. E o numero e ajustavel por env sem tocar em
+// codigo — quem precisar de 8.000 de novo poe DEFAULT_MAX_CHARS=8000.
+export const DEFAULT_MAX_CHARS = clampEnv(process.env.DEFAULT_MAX_CHARS, 5000, 200, HARD_MAX_CHARS);
 
 // Teto de páginas por chamada em read_multiple_pages e crawl_site.
 export const MAX_PAGES_PER_CALL = 30;

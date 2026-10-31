@@ -1,0 +1,41 @@
+{
+  "geradoEm": "2026-10-31T23:05:17.151Z",
+  "nota": "So hash do par local+valor. O segredo real nunca e escrito aqui.",
+  "achados": [
+    {
+      "local": "dbf701ef:dev/_bateria-pos-pdf-memo.mjs",
+      "motivo": "entropia 4.90 bits",
+      "id": "5f003140b285bb7b"
+    },
+    {
+      "local": "d302a93f:dev/_repete-outliers.mjs",
+      "motivo": "entropia 4.90 bits",
+      "id": "15331db5056923ed"
+    },
+    {
+      "local": "1059fdd7:dev/_bateria-limite-render.mjs",
+      "motivo": "entropia 4.90 bits",
+      "id": "c98e3b4a1f698c54"
+    },
+    {
+      "local": "56df95d8:dev/_mede-render-repete.mjs",
+      "motivo": "entropia 4.90 bits",
+      "id": "8b57ce62d2d3e8f0"
+    },
+    {
+      "local": "025e6bb5:dev/_bateria-render-pesado.mjs",
+      "motivo": "entropia 4.90 bits",
+      "id": "076c2c16a0f2d7be"
+    },
+    {
+      "local": "4d2803fe:dev/_probe-bateria.mjs",
+      "motivo": "entropia 4.48 bits",
+      "id": "33d3bf249e964f86"
+    },
+    {
+      "local": "4d2803fe:dev/_probe-bateria.mjs",
+      "motivo": "entropia 4.90 bits",
+      "id": "57fc6c2f2f2febf6"
+    }
+  ]
+}

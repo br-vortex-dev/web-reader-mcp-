@@ -132,6 +132,38 @@ test("ROBOTS_RESPECT=0 desliga a checagem (escape hatch)", { timeout: 30000 }, a
   }
 });
 
+/* --------------------- redirect: a permissão é do destino --------------------- */
+
+// O robots.txt e checado no caminho PEDIDO, entao um redirect podia servir de
+// porta: pede /para-privado (permitido), o site manda para /privado/destino
+// (Disallow: /privado) e a leitura saia como se tivesse permissao. O SSRF ja era
+// revalidado a cada salto; o robots nao era.
+test("redirect para caminho bloqueado e bloqueado no DESTINO", { timeout: 30000 }, async () => {
+  const r = await mcp.call("read_page", { url: `${fixture.url}/para-privado` });
+  assert.equal(r.isError, true, `deveria bloquear pelo destino: ${r.text}`);
+  assert.match(
+    r.text,
+    /o caminho \/privado\/destino casa com "Disallow: \/privado"/,
+    `a mensagem tem de apontar o destino: ${r.text}`
+  );
+  assert.doesNotMatch(r.text, /MARCADO-PRIVADO/, "o corpo bloqueado nao pode aparecer na resposta");
+});
+
+test("o bloqueio do destino vale para as outras ferramentas de leitura", { timeout: 30000 }, async () => {
+  const r = await mcp.call("extract_links", { url: `${fixture.url}/para-privado` });
+  assert.equal(r.isError, true, `deveria bloquear: ${r.text}`);
+  assert.match(r.text, /\/privado\/destino/);
+});
+
+// Contra-teste: a revalidacao nao pode virar trabalho (nem falso bloqueio)
+// quando o redirect so acrescenta parametro de rastreio ao MESMO caminho.
+test("redirect que muda so a query nao bloqueia nem revalida", { timeout: 30000 }, async () => {
+  const r = await mcp.call("read_page", { url: `${fixture.url}/so-query` });
+  assert.equal(r.isError, false, `nao deveria bloquear: ${r.text}`);
+  assert.match(r.text, /MARCADO-LIVRE-QUERY/);
+  assert.match(r.text, /URL: .+\/so-query\?utm=campanha/, `finalUrl esperado no cabecalho: ${r.text}`);
+});
+
 // Garante que a fixture serve as regras que os casos acima assumem: se
 // alguem mexer no robots.txt do fixture, este teste quebra primeiro.
 test("a fixture serve as regras que os casos assumem", async () => {

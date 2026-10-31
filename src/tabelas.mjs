@@ -59,7 +59,15 @@ function tabelasDaPagina(payload) {
 }
 
 function textoTimpo(valor, limite = LIMITE_CELULA) {
-  const texto = String(valor || "").replace(/\s+/g, " ").trim();
+  const texto = String(valor || "")
+    // Bandeira nao e dado. Na lista de países da Wikipedia cada célula levava
+    // ~120 caracteres de URL de imagem (`![](https://thumb.wikimedia.org/...)`)
+    // antes do nome do país: o modelo recebia o caminho do ícone e não o dado.
+    // Mantém o texto alternativo, descarta a URL.
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/!\[[^\]]*\]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
   // emLinha corta sem partir um par de substituição (emoji ao meio).
   return emLinha(texto, limite);
 }
@@ -152,6 +160,42 @@ function comLinhas(tabelas, quantas) {
 }
 
 /**
+ * Serializa as tabelas em JSON com UMA linha por registro.
+ *
+ * `JSON.stringify(tabelas, null, 2)` põe cada CELULA na sua linha: na lista de
+ * países da Wikipedia, 15 linhas de 6 colunas custaram 4.327 caracteres — mais
+ * da metade era indentação, aspas e quebra de linha. Aqui o objeto continua
+ * indentado (é o que o modelo lê bem), mas `colunas` e cada linha de dados
+ * viram uma linha só. Mesma JSON válido, bem menos texto: menos byte na rede,
+ * menos token de decode na IA e mais linha cabendo no mesmo `maxChars`.
+ */
+function jsonObjeto(tabela) {
+  const partes = [];
+  for (const [chave, valor] of Object.entries(tabela)) {
+    const nome = JSON.stringify(chave);
+    const primitivo = (v) => !v || typeof v !== "object";
+    const ehMatriz = Array.isArray(valor) && valor.every((v) => Array.isArray(v) && v.every(primitivo));
+    const ehLista = Array.isArray(valor) && valor.every(primitivo);
+    if (ehMatriz) {
+      // `linhas`: uma linha de JSON por linha da tabela. E assim que o teto de
+      // `maxChars` passa a contar dados em vez de indentacao.
+      const corpo = valor.map((linha) => `      ${JSON.stringify(linha)}`).join(",\n");
+      partes.push(`    ${nome}: [${corpo ? `\n${corpo}\n    ` : ""}]`);
+    } else if (ehLista) {
+      partes.push(`    ${nome}: ${JSON.stringify(valor)}`);
+    } else {
+      partes.push(`    ${nome}: ${JSON.stringify(valor, null, 2).replace(/\n/g, "\n    ")}`);
+    }
+  }
+  return `  {\n${partes.join(",\n")}\n  }`;
+}
+
+export function jsonTabelas(tabelas) {
+  if (!tabelas.length) return "[]";
+  return `[\n${tabelas.map(jsonObjeto).join(",\n")}\n]`;
+}
+
+/**
  * Corta o JSON por LINHAS inteiras quando ele passa do teto de caracteres.
  *
  * O corte tira as últimas linhas primeiro. A busca binária existe porque o
@@ -161,25 +205,25 @@ function comLinhas(tabelas, quantas) {
  */
 function limitarPorCaracteres(tabelas, maxChars) {
   const totalLinhas = tabelas.reduce((soma, tabela) => soma + tabela.linhas.length, 0);
-  let formatado = JSON.stringify(tabelas, null, 2);
+  let formatado = jsonTabelas(tabelas);
   if (formatado.length <= maxChars) return { tabelas, formatado, linhasCortadas: 0 };
 
   let baixo = 0;
   let alto = totalLinhas;
   while (baixo < alto) {
     const meio = Math.ceil((baixo + alto) / 2);
-    if (JSON.stringify(comLinhas(tabelas, meio), null, 2).length <= maxChars) baixo = meio;
+    if (jsonTabelas(comLinhas(tabelas, meio)).length <= maxChars) baixo = meio;
     else alto = meio - 1;
   }
 
   let recortadas = comLinhas(tabelas, baixo);
-  formatado = JSON.stringify(recortadas, null, 2);
+  formatado = jsonTabelas(recortadas);
   // O contador de linhas omitidas muda de tamanho no JSON (9 → 10); o ajuste
   // garante que o teto vale mesmo no degrau.
   while (formatado.length > maxChars && baixo > 0) {
     baixo--;
     recortadas = comLinhas(tabelas, baixo);
-    formatado = JSON.stringify(recortadas, null, 2);
+    formatado = jsonTabelas(recortadas);
   }
   return { tabelas: recortadas, formatado, linhasCortadas: totalLinhas - baixo };
 }
