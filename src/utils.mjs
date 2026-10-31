@@ -9,6 +9,8 @@
  *     novo, ocupa outra vaga no cache).
  *   - urlSemCredenciais: tira user:senha@ antes de ecoar uma URL.
  *   - inteiroOuPadrao: parâmetro numérico dentro da faixa que o schema promete.
+ *   - emLinha: texto de uma linha só, para não forjar campos na saída.
+ *   - cortarSemPartirEmoji: corte duro que não quebra um emoji ao meio.
  *   - criarFila: fila FIFO para não disparar tudo de uma vez.
  *   - criarLimitador / criarLimitadorDeBytes / criarLimitadorPorChave: quantas
  *     requisições cabem ao mesmo tempo, no total e por host.
@@ -23,7 +25,8 @@
  * Nada aqui faz rede: é só controle de fluxo, memória e endereço.
  *
  * QUEM USA
- *   Usado por: busca-relevante, faq, fetch, security, snapshot, tabelas.
+ *   Usado por: busca-relevante, faq, feeds, fetch, security, snapshot,
+ *   tabelas, tools.
  */
 
 import { ServidorOcupadoError } from "./errors.mjs";
@@ -38,6 +41,33 @@ export function inteiroOuPadrao(valor, padrao, minimo, maximo) {
   const numero = Number(valor);
   if (!Number.isFinite(numero)) return padrao;
   return Math.max(minimo, Math.min(maximo, Math.floor(numero)));
+}
+
+/**
+ * Texto de uma linha só, para não forjar campos na saída.
+ *
+ * Nomes que vêm de fora (chave de JSON, termo de busca, caminho) podem conter
+ * quebra de linha: no markdown da resposta, ela viraria uma linha nova com
+ * cara de campo legítimo ("URL: ..."). Aqui vira espaço, e o tamanho é
+ * limitado para um texto gigante não empurrar o resto.
+ */
+/**
+ * Corta no teto sem partir um par de substituição (emoji): meio par vira
+ * caractere quebrado na resposta. Usado por emLinha e pelas respostas do FAQ,
+ * que precisam do corte SEM trocar quebra de linha por espaço.
+ */
+export function cortarSemPartirEmoji(texto, teto) {
+  if (texto.length <= teto) return texto;
+  let corte = teto;
+  const ultimo = texto.charCodeAt(corte - 1);
+  if (ultimo >= 0xd800 && ultimo <= 0xdbff) corte--;
+  return texto.slice(0, corte);
+}
+
+export function emLinha(valor, teto = 80) {
+  const limpo = String(valor).replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ").trim();
+  if (limpo.length <= teto) return limpo;
+  return cortarSemPartirEmoji(limpo, teto) + "…";
 }
 
 /* ============================ URL canônica ============================ *

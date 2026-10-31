@@ -33,15 +33,14 @@ test("o padrao de maxChars e 8000 e vale tambem no argumento omitido", async () 
   assert.equal(DEFAULT_MAX_CHARS, 8000, "DEFAULT_MAX_CHARS deve ser 8000");
 
   // O texto do fixture tem mais de 8000 caracteres: sem maxChars, o corte tem
-  // de acontecer exatamente em 8000 (mais o aviso de truncamento).
+  // de acontecer exatamente em 8000. "exibidos" conta so o texto da pagina —
+  // o aviso de truncamento vem depois e nao entra na conta.
   const r = await mcp.call("read_page", { url: `${fixture.url}/longa` });
   assert.equal(r.isError, false, r.text);
-  // O corte e em 8000 caracteres; o que vem depois e o aviso de truncamento,
-  // entao "exibidos" passa um pouco de 8000.
   const m = r.text.match(/Conteudo: (\d+) caracteres \(exibidos (\d+)\)/);
   assert.ok(m, `cabecalho inesperado: ${r.text.slice(0, 200)}`);
   assert.ok(Number(m[1]) > 8000, `a pagina deveria passar de 8000 caracteres: ${m[1]}`);
-  assert.ok(Number(m[2]) > 8000 && Number(m[2]) < 8200, `o corte deveria ser em 8000: ${m[2]}`);
+  assert.equal(Number(m[2]), 8000, `exibidos deve ser o corte exato, sem o aviso: ${m[2]}`);
   assert.match(r.text, /conteudo truncado em 8000 caracteres/);
 });
 
@@ -60,8 +59,26 @@ test("DEFAULT_TIMEOUT_MS e 8000 no padrao de producao", () => {
 
 test("o truncamento usa a constante exportada, nao um numero fixo", () => {
   const texto = "a".repeat(9000);
-  const { text, truncated } = truncate(texto, DEFAULT_MAX_CHARS);
+  const { text, truncated, shown } = truncate(texto, DEFAULT_MAX_CHARS);
   assert.equal(truncated, true);
   assert.ok(text.length > DEFAULT_MAX_CHARS, "o aviso de truncamento entra no final");
+  assert.equal(shown, DEFAULT_MAX_CHARS, "shown conta so o texto original entregue");
   assert.match(text, /conteudo truncado em 8000 caracteres/);
+});
+
+test("texto que cabe inteiro tambem informa shown", () => {
+  const { truncated, shown } = truncate("curto", 200);
+  assert.equal(truncated, false);
+  assert.equal(shown, 5);
+});
+
+test("o corte nao parte um emoji ao meio", () => {
+  // O emoji ocupa duas posicoes e comeca na 199: cortar em 200 deixaria só a
+  // metade de cima, que o cliente mostra como caractere quebrado.
+  const texto = "a".repeat(199) + "😀" + "b".repeat(100);
+  const { text } = truncate(texto, 200);
+  const corpo = text.slice(0, text.indexOf("\n\n[..."));
+  assert.equal(corpo.length, 199, "o par surrogado inteiro fica de fora");
+  assert.ok(!/[\uD800-\uDFFF]/.test(corpo));
+  assert.match(text, /conteudo truncado em 199 caracteres/);
 });

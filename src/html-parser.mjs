@@ -40,6 +40,38 @@ const SKIP_TAGS = new Set([
   "head", "select", "button",
 ]);
 
+// Tags cujo conteúdo não pode gerar LINK. É um conjunto diferente do
+// SKIP_TAGS de propósito: menu, cabeçalho, rodapé e barra lateral não são
+// texto de leitura, mas são justamente para onde a página aponta. Usar a
+// mesma lista nos dois lugares fazia o extract_links e o crawl perderem a
+// navegação inteira do site.
+const SKIP_TAGS_LINKS = new Set([
+  "script", "style", "noscript", "template", "svg", "canvas", "iframe",
+  "object", "audio", "video", "head", "select", "button", "textarea",
+]);
+
+// Elementos cujo conteúdo é TEXTO, não marcação: no navegador, uma tag
+// escrita dentro deles nunca é interpretada. O tokenizador só reconhece as
+// tags de skip, então o coletor guarda este estado à parte para não aceitar
+// um <base href> que mora no meio de um <script> (string de template) — isso
+// mudaria o endereço de TODOS os links da página por causa de um exemplo de
+// código.
+const TAGS_DE_TEXTO_BRUTO = new Set(["script", "style", "noscript", "template", "textarea"]);
+
+// Áreas de "moldura" da página. Os links delas entram na lista DEPOIS dos
+// links do conteúdo: uma página com 40 itens de menu não pode empurrar o
+// artigo para fora do limite de exibição.
+const TAGS_DE_MOLDURA = new Set(["nav", "header", "footer", "aside", "form"]);
+
+// Teto do texto guardado por link durante a coleta. O texto serve para a
+// pessoa escolher o que abrir; guardar um link com megabytes de texto (uma
+// âncora que envolve a página inteira) só gastaria memória.
+const TEXTO_DO_LINK_MAX_COLETADO = 500;
+
+// Link que era só uma imagem sem descrição fica com este texto até aparecer
+// uma aparição melhor do mesmo endereço.
+const SEM_TEXTO = "(sem texto)";
+
 // Tags de bloco que, DENTRO de <pre>, não podem emitir quebra de linha.
 const PRE_SILENCE_TAGS = new Set([
   "h1", "h2", "h3", "h4", "h5", "h6",
@@ -48,9 +80,11 @@ const PRE_SILENCE_TAGS = new Set([
 ]);
 
 // Tags cujos atributos algum consumidor realmente lê (`href`, `src`, `alt`).
-// Para todas as outras, o tokenizador só paga `parseAttrs` se o corpo da tag
-// contiver "aria-hidden" — ver o comentário longo no ponto de emissão.
-const TAGS_COM_ATTRS = new Set(["a", "img"]);
+// `<base>` entra pela mesma razão: o href dele muda a resolução dos links da
+// página inteira. Para todas as outras, o tokenizador só paga `parseAttrs` se
+// o corpo da tag contiver "aria-hidden" — ver o comentário longo no ponto de
+// emissão.
+const TAGS_COM_ATTRS = new Set(["a", "img", "base"]);
 
 // Objeto vazio compartilhado: evita alocar um `{}` por tag sem atributos.
 // Ninguém escreve em `token.attrs`, então é seguro reaproveitar a instância.
@@ -141,6 +175,10 @@ function decodificarCorpo(body) {
     }
     const code = parseInt(isHex ? body.slice(2) : body.slice(1), isHex ? 16 : 10);
     if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return null;
+    // Surrogate solto e o codigo 0 nao sao caracteres validos de texto: o
+    // padrao HTML manda trocar por U+FFFD. Antes, "&#xD800;" saia como metade
+    // de um par (um "meio emoji") e quebrava qualquer corte posterior.
+    if (code === 0 || (code >= 0xd800 && code <= 0xdfff)) return "\uFFFD";
     try {
       return String.fromCodePoint(code);
     } catch {
@@ -155,8 +193,12 @@ function decodificarCorpo(body) {
       return null;
     }
   }
+  // A tabela e um objeto literal, entao nomes herdados do Object
+  // ("constructor", "toString") existem na busca e devolveriam funcao em vez
+  // de texto — um feed com "&constructor;" injetava o codigo da funcao na
+  // saida. So valor de texto e entidade de verdade.
   const replacement = NAMED_ENTITIES[body];
-  return replacement === undefined ? null : replacement;
+  return typeof replacement === "string" ? replacement : null;
 }
 
 /** Teto de caracteres entre `&` e `;`: cobre toda entidade nomeada do HTML. */
@@ -313,6 +355,69 @@ function parseAttrs(source) {
     attrs[nome.toLowerCase()] = valor.indexOf("&") === -1 ? valor : decodeEntities(valor);
   }
   return attrs;
+}
+
+/**
+ * Índice do "<" da próxima tag com esse nome, sem diferenciar maiúsculas e
+ * com fronteira de nome ("<metadata>" não é "<meta>"). Devolve -1 quando não
+ * há mais. É uma varredura por indexOf("<"): linear no documento, ao contrário
+ * do regex `[^>]*` que em página malformada voltava atrás a cada posição.
+ */
+export function proximaTag(html, nome, aPartirDe = 0) {
+  const alvo = String(nome).toLowerCase();
+  let pos = aPartirDe - 1;
+  while ((pos = html.indexOf("<", pos + 1)) !== -1) {
+    let i = 1;
+    while (i <= alvo.length && (html.charCodeAt(pos + i) | 32) === alvo.charCodeAt(i - 1)) i++;
+    if (i <= alvo.length) continue;
+    const depois = html.charCodeAt(pos + alvo.length + 1);
+    const ehPalavra =
+      (depois >= 48 && depois <= 57) ||
+      (depois >= 65 && depois <= 90) ||
+      (depois >= 97 && depois <= 122) ||
+      depois === 95;
+    if (ehPalavra) continue;
+    return pos;
+  }
+  return -1;
+}
+
+/**
+ * Índice do ">" que fecha a tag começada em `inicio`, respeitando aspas;
+ * -1 quando a tag não fecha. Aspas só abrem valor depois de "=" — um
+ * apóstrofo solto em valor sem aspas (content=it's) não abre nada.
+ */
+export function fimDaTag(html, inicio) {
+  let i = inicio + 1;
+  let aspa = 0;
+  while (i < html.length) {
+    const c = html.charCodeAt(i);
+    if (aspa) {
+      if (c === aspa) aspa = 0;
+    } else if (c === 62) {
+      return i;
+    } else if (c === 34 || c === 39) {
+      let j = i - 1;
+      while (j > inicio && ehEspaco(html.charCodeAt(j))) j--;
+      if (html.charCodeAt(j) === 61) aspa = c;
+    }
+    i++;
+  }
+  return -1;
+}
+
+/**
+ * Atributos de uma tag JÁ RECORTADA, com o nome da tag incluído ("<meta ...").
+ * Devolve mapa nome -> valor decodificado; nome repetido, o último vence.
+ */
+export function atributosDaTag(tag) {
+  let i = 1;
+  while (i < tag.length) {
+    const c = tag.charCodeAt(i);
+    if (ehEspaco(c) || c === 47 || c === 62) break;
+    i++;
+  }
+  return parseAttrs(tag.slice(i));
 }
 
 /** Compara um código de caractere com uma letra ASCII, ignorando a caixa. */
@@ -589,6 +694,18 @@ function resolverUrl(href, baseUrl) {
 function resolveUrl(href, baseUrl) {
   const info = resolverUrl(href, baseUrl);
   return info === null ? null : info.href;
+}
+
+/**
+ * O bloco está marcado como escondido para leitores de tela?
+ *
+ * O valor é comparado sem diferenciar maiúsculas: `aria-hidden="TRUE"` é
+ * válido em HTML e escondia o bloco só para quem escreveu o parser — o
+ * conteúdo continuava entrando no texto e na lista de links.
+ */
+function ehAriaHidden(attrs) {
+  const valor = attrs && attrs["aria-hidden"];
+  return typeof valor === "string" && valor.trim().toLowerCase() === "true";
 }
 
 /**
@@ -1075,10 +1192,10 @@ function fronteiraSegura(st) {
 function polirTexto(texto) {
   let resultado = texto;
   if (resultado.indexOf("[") !== -1) {
-    resultado = resultado
-      .replace(/\[\s*\]/g, "")
-      .replace(/\[\s*\n\s*\]/g, "")
-      .replace(/\[\s*\|\s*\]/g, "");
+    // Par de colchetes vazio só sai quando NÃO abre link ou imagem: `[](...)`
+    // e `![](...)` são markdown válido (a imagem sem descrição é comum) e
+    // comer os colchetes deixava `!(...)`, que nenhum leitor renderiza.
+    resultado = resultado.replace(/\[[\s|]*\](?!\()/g, "");
   }
   if (resultado.charCodeAt(0) === 91) {
     resultado = resultado
@@ -1140,90 +1257,202 @@ export function htmlToMarkdown(html, baseUrl, opcoes = {}) {
 /**
  * Cria o coletor de links da passada única.
  *
- * Ele mantém o próprio estado (pilha de tags ignoradas, link aberto no
+ * Ele mantém o próprio estado (tags abertas que importam, link aberto no
  * momento) e roda em PARALELO à conversão do markdown, token a token. Duas
  * consequências que importam:
  *
  *   - Não depende do estado da conversão: `processar()` pode ser chamado
  *     antes, depois ou mesmo quando o markdown já foi finalizado pela parada
  *     antecipada — e continua coletando o rabo da página.
- *   - As regras de "o que não é conteúdo" são as MESMAS do `extractLinks`
- *     (SKIP_TAGS e blocos aria-hidden). Se divergissem, a passada única
- *     devolveria links diferentes da função dedicada.
+ *   - É a ÚNICA implementação de coleta: `extractLinks` usa este mesmo
+ *     coletor. Antes eram duas cópias com as mesmas regras, e todo defeito
+ *     tinha de ser corrigido duas vezes.
  *
- * Devolve um objeto com `processar(token)` e o array `links`, que já sai
- * deduplicado por href e com a marca de interno/externo.
+ * O que vale aqui:
+ *   - tags de SKIP_TAGS_LINKS e blocos aria-hidden não geram links;
+ *   - links de menu/cabeçalho/rodapé/barra lateral entram DEPOIS dos links do
+ *     conteúdo;
+ *   - o primeiro <base href> válido vale para a página inteira — inclusive
+ *     para os links que aparecem ANTES dele, como no navegador. Por isso o
+ *     href bruto é guardado e só resolvido em `finalizar()`;
+ *   - um <a> novo fecha o anterior (como o navegador faz) e o que ficou
+ *     aberto no fim é fechado em `finalizar()`.
+ *
+ * Devolve `processar(token)` e `finalizar()`, que devolve o array pronto,
+ * sem duplicatas e com a marca de interno/externo.
  */
 function criarColetorDeLinks(baseUrl) {
-  const links = [];
-  const vistos = new Set();
-  const baseHost = hostOf(baseUrl);
-  const pilhaAria = [];
-  let profundidadeSkip = 0;
+  // Links já fechados, na ordem em que apareceram, ainda com o href BRUTO:
+  // a resolução acontece no fim, quando a base definitiva da página já é
+  // conhecida.
+  const coletados = [];
+  // Só as tags que mudam o estado entram nesta pilha (skip, moldura e <a>);
+  // guardar toda div aberta faria o fecho custar uma busca na página inteira.
+  const abertos = [];
+  let base = baseUrl;
+  let baseDefinida = false;
+  let ignorados = 0;
+  let molduras = 0;
+  let textosBrutos = 0;
   let linkAtual = null;
 
-  function abrir(token, tagIgnorada, oculto) {
-    if (tagIgnorada || oculto) {
-      if (!token.selfClosing) {
-        profundidadeSkip++;
-        pilhaAria.push(token.tag);
-      }
-      return;
-    }
-    if (profundidadeSkip !== 0) return;
-    if (token.tag === "a") {
-      const info = resolverUrl(token.attrs.href, baseUrl);
-      linkAtual = {
-        href: info === null ? null : info.href,
-        host: info === null ? "" : info.host,
-        parts: [],
-        imgAlt: null,
-      };
-    }
-    if (token.tag === "img" && linkAtual && !linkAtual.imgAlt) {
-      const alt = (token.attrs.alt || "").trim();
-      if (alt) linkAtual.imgAlt = alt;
-    }
+  /** Guarda um link fechado. A deduplicação fica para o fim, com a base final. */
+  function guardarLink(hrefBruto, texto, emMoldura) {
+    if (hrefBruto === null || hrefBruto === undefined || hrefBruto === "") return;
+    coletados.push({ hrefBruto, texto, emMoldura });
   }
 
-  function fechar(token, tagIgnorada) {
-    const idx = pilhaAria.lastIndexOf(token.tag);
-    if (idx !== -1) {
-      pilhaAria.length = idx;
-      if (profundidadeSkip > 0) profundidadeSkip--;
-      return;
-    }
-    if (tagIgnorada) {
-      if (profundidadeSkip > 0) profundidadeSkip--;
-      return;
-    }
-    if (profundidadeSkip !== 0) return;
-    if (token.tag !== "a" || !linkAtual) return;
-    const href = linkAtual.href;
-    const host = linkAtual.host;
-    // O texto do link é o que estava entre <a>...</a>; sem texto, cai para o
-    // alt da imagem (link que é só imagem) e, por último, para um marcador.
+  /**
+   * Fecha um link. `entrada` é o objeto da pilha quando o fecho veio de uma
+   * tag: se ele já não é o link aberto (foi fechado por um <a> novo), não há
+   * nada a fazer — sem essa checagem o </a> atrasado fecharia o link errado.
+   */
+  function fecharLink(entrada) {
+    if (linkAtual === null || (entrada !== undefined && linkAtual !== entrada)) return;
     const texto =
       decodeEntities(linkAtual.parts.join("")).replace(/\s+/g, " ").trim() ||
       linkAtual.imgAlt ||
-      "(sem texto)";
+      SEM_TEXTO;
+    const hrefBruto = linkAtual.hrefBruto;
+    const emMoldura = linkAtual.emMoldura;
+    // O objeto pode continuar na pilha (fecho atrasado por causa de um <a>
+    // novo); soltar o texto evita guardar o parágrafo inteiro à toa.
+    linkAtual.parts.length = 0;
+    linkAtual.imgAlt = null;
     linkAtual = null;
-    if (href && !vistos.has(href)) {
-      vistos.add(href);
-      links.push({ text: texto, href, internal: host === baseHost });
+    guardarLink(hrefBruto, texto, emMoldura);
+  }
+
+  function abrir(token) {
+    // <base href> vale para os links da página inteira; o primeiro com href
+    // válido ganha. Ele costuma morar no <head>, que é uma área ignorada —
+    // por isso é lido ANTES da checagem de skip. Dentro de <script>/<style>
+    // ele é só texto (o navegador não o interpreta), então não conta.
+    if (token.tag === "base") {
+      if (textosBrutos === 0 && !baseDefinida && token.attrs.href) {
+        const resolvida = resolverUrl(token.attrs.href, base);
+        if (resolvida !== null) {
+          base = resolvida.href;
+          baseDefinida = true;
+        }
+      }
+      return;
+    }
+    const bruto = TAGS_DE_TEXTO_BRUTO.has(token.tag);
+    const ignora = ehAriaHidden(token.attrs) || SKIP_TAGS_LINKS.has(token.tag);
+    if (ignora) {
+      if (!token.selfClosing) {
+        abertos.push({ tag: token.tag, tipo: "skip", bruto });
+        ignorados++;
+        if (bruto) textosBrutos++;
+      }
+      return;
+    }
+    if (TAGS_DE_MOLDURA.has(token.tag)) {
+      if (!token.selfClosing) {
+        abertos.push({ tag: token.tag, tipo: "moldura" });
+        molduras++;
+      }
+      return;
+    }
+    if (token.tag !== "a") {
+      if (token.tag === "img" && linkAtual !== null && ignorados === 0 && !linkAtual.imgAlt) {
+        const alt = (token.attrs.alt || "").trim();
+        if (alt) linkAtual.imgAlt = alt;
+      }
+      return;
+    }
+    if (ignorados > 0) return;
+    // HTML fecha o <a> anterior quando outro abre (páginas sem </a>).
+    fecharLink(linkAtual);
+    // Normalmente o link anterior é o topo da pilha: tira agora, para uma
+    // página com milhares de <a> sem fecho não acumular entrada à toa.
+    if (abertos.length > 0 && abertos[abertos.length - 1].tipo === "link") abertos.pop();
+    linkAtual = {
+      tag: "a",
+      tipo: "link",
+      hrefBruto: token.attrs.href === undefined ? null : String(token.attrs.href),
+      emMoldura: molduras > 0,
+      parts: [],
+      comprimento: 0,
+      imgAlt: null,
+    };
+    abertos.push(linkAtual);
+  }
+
+  function fechar(token) {
+    // O tokenizador não trata <script> como texto: um "</a>" dentro de um
+    // script chega aqui como fecho de verdade. Dentro de bloco ignorado ele
+    // não pode fechar o link que está do lado de fora.
+    if (ignorados > 0 && token.tag === "a") return;
+    // Fecho de tag que não muda estado (div, p, span...): a pilha nem é
+    // tocada. Fecho de tag empilhada desempilha a própria e as que ficaram
+    // abertas dentro dela — um </nav> mal fechado não deixa o skip travado.
+    for (let i = abertos.length - 1; i >= 0; i--) {
+      if (abertos[i].tag !== token.tag) continue;
+      while (abertos.length > i) {
+        const aberto = abertos.pop();
+        if (aberto.tipo === "skip") {
+          ignorados--;
+          if (aberto.bruto) textosBrutos--;
+        } else if (aberto.tipo === "moldura") molduras--;
+        else if (aberto.tipo === "link") fecharLink(aberto);
+      }
+      return;
     }
   }
 
   return {
-    links,
     processar(token) {
-      const tagIgnorada = SKIP_TAGS.has(token.tag);
-      const oculto = Boolean(token.attrs && token.attrs["aria-hidden"] === "true");
-      if (token.type === "open") abrir(token, tagIgnorada, oculto);
-      else if (token.type === "close") fechar(token, tagIgnorada);
-      else if (token.type === "text" && linkAtual && profundidadeSkip === 0) {
-        linkAtual.parts.push(token.value);
+      if (token.type === "open") abrir(token);
+      else if (token.type === "close") fechar(token);
+      else if (token.type === "text" && linkAtual !== null && ignorados === 0) {
+        const restante = TEXTO_DO_LINK_MAX_COLETADO - linkAtual.comprimento;
+        if (restante > 0) {
+          const fatia = token.value.length > restante ? token.value.slice(0, restante) : token.value;
+          linkAtual.parts.push(fatia);
+          linkAtual.comprimento += fatia.length;
+        }
       }
+    },
+    finalizar() {
+      fecharLink(linkAtual);
+      const baseHost = hostOf(base);
+      const doConteudo = [];
+      const daMoldura = [];
+      const porHref = new Map();
+      for (const entrada of coletados) {
+        const info = resolverUrl(entrada.hrefBruto, base);
+        if (info === null) continue;
+        const existente = porHref.get(info.href);
+        if (existente) {
+          // Primeira aparição sem texto (imagem sem descrição) e a segunda
+          // com texto real: a boa vence.
+          if (existente.text === SEM_TEXTO && entrada.texto !== SEM_TEXTO) existente.text = entrada.texto;
+          // O mesmo link apareceu antes na moldura e agora no conteúdo: ele
+          // muda para a lista do conteúdo, que é exibida primeiro.
+          if (!entrada.emMoldura && existente.emMoldura) {
+            existente.emMoldura = false;
+            const posicao = daMoldura.indexOf(existente);
+            if (posicao !== -1) daMoldura.splice(posicao, 1);
+            doConteudo.push(existente);
+          }
+          continue;
+        }
+        const nova = {
+          text: entrada.texto,
+          href: info.href,
+          internal: info.host === baseHost,
+          emMoldura: entrada.emMoldura,
+        };
+        porHref.set(info.href, nova);
+        (entrada.emMoldura ? daMoldura : doConteudo).push(nova);
+      }
+      return doConteudo.concat(daMoldura).map((entrada) => ({
+        text: entrada.text,
+        href: entrada.href,
+        internal: entrada.internal,
+      }));
     },
   };
 }
@@ -1274,6 +1503,15 @@ export function htmlToMarkdownComLinks(html, baseUrl, opcoes = {}) {
   const emit = (chunk) => st.emit(chunk);
   const comLinks = opcoes.coletarLinks !== false;
   const coletor = comLinks ? criarColetorDeLinks(baseUrl) : null;
+  // O <base href> muda a resolução de TODO link e imagem da página. O
+  // primeiro válido ganha — e vale inclusive para o que aparece antes dele no
+  // documento, porque o navegador resolve a página inteira com a mesma base.
+  // Aqui a base é aplicada a partir do ponto em que aparece (a conversão é
+  // uma passada só); páginas reais trazem o <base> no <head>, antes do
+  // conteúdo. Um <base> dentro de <script>/<style> é só texto e não conta.
+  let baseDosLinks = baseUrl;
+  let baseDosLinksDefinida = false;
+  let textosBrutos = 0;
   let markdownFinal = null;
   const minimo = Number(opcoes.minCharsEntregaveis) > 0 ? Math.floor(opcoes.minCharsEntregaveis) : 0;
   const diagnostico = opcoes.diagnostico || null;
@@ -1332,10 +1570,18 @@ export function htmlToMarkdownComLinks(html, baseUrl, opcoes = {}) {
 
     // ---- abertura de tag --------------------------------------------
     if (token.type === "open") {
-      const escondido = token.attrs["aria-hidden"] === "true";
+      if (token.tag === "base" && textosBrutos === 0 && !baseDosLinksDefinida) {
+        const resolvida = resolverUrl(token.attrs.href, baseDosLinks);
+        if (resolvida !== null) {
+          baseDosLinks = resolvida.href;
+          baseDosLinksDefinida = true;
+        }
+      }
+      const escondido = ehAriaHidden(token.attrs);
       if (SKIP_TAGS.has(token.tag) || escondido) {
         if (token.selfClosing) return;
         st.skipDepth++;
+        if (TAGS_DE_TEXTO_BRUTO.has(token.tag)) textosBrutos++;
         if (escondido) st.ariaHiddenStack.push(token.tag);
         return;
       }
@@ -1358,7 +1604,7 @@ export function htmlToMarkdownComLinks(html, baseUrl, opcoes = {}) {
                  tag === "caption" || tag === "tbody" || tag === "thead" || tag === "tfoot") {
         abrirTabela(st, tag, emit);
       } else if (tag === "a" || tag === "img") {
-        abrirLinkOuImagem(st, token, baseUrl, emit);
+        abrirLinkOuImagem(st, token, baseDosLinks, emit);
       } else if (tag === "strong" || tag === "b") {
         if (st.preDepth === 0) emit("**");
       } else if (tag === "em" || tag === "i") {
@@ -1386,6 +1632,7 @@ export function htmlToMarkdownComLinks(html, baseUrl, opcoes = {}) {
     }
     if (SKIP_TAGS.has(token.tag)) {
       if (st.skipDepth > 0) st.skipDepth--;
+      if (TAGS_DE_TEXTO_BRUTO.has(token.tag) && textosBrutos > 0) textosBrutos--;
       return;
     }
     if (st.skipDepth > 0) return;
@@ -1406,7 +1653,7 @@ export function htmlToMarkdownComLinks(html, baseUrl, opcoes = {}) {
   const markdown = markdownFinal !== null ? markdownFinal : finalizarConversao(st);
   return {
     markdown,
-    links: coletor === null ? [] : coletor.links,
+    links: coletor === null ? [] : coletor.finalizar(),
     tabelas: st.tabelas,
   };
 }
@@ -1414,81 +1661,22 @@ export function htmlToMarkdownComLinks(html, baseUrl, opcoes = {}) {
 /**
  * Extrai todos os links de uma página HTML.
  *
- * Espelha o mesmo critério de "conteúdo que não é conteúdo" do
- * `htmlToMarkdown`: tags de skip E blocos `aria-hidden="true"` são ignorados.
- * Sem isso, um link dentro de um carrossel/navegação decorativa marcado como
- * aria-hidden aparecia na lista de links mas sumia do texto — e uma IA lendo a
- * lista acharia que a página tem um link que o markdown diz não existir.
+ * Usa o MESMO coletor da passada única (`criarColetorDeLinks`): as regras de
+ * desconto, o <base href>, a ordem "conteúdo antes da moldura" e o fecho de
+ * link implícito são idênticos aos de `htmlToMarkdownComLinks`. Antes eram
+ * duas cópias da mesma lógica, e corrigir uma deixava a outra com o defeito.
  *
- * O `ariaHiddenStack` guarda a tag de CADA bloco aberto, então o fecho de uma
- * tag comum (ex.: `</nav>`) não baixa o contador de um bloco aria-hidden que
- * continua aberto — sem isso, um bloco mal fechado engolia os links seguintes.
+ * Links de menu, cabeçalho, rodapé e barra lateral ENTRAM na lista (quem
+ * desenha a página costuma apontar para páginas úteis por eles); o que não
+ * entra é conteúdo de script/style e blocos aria-hidden.
  */
 export function extractLinks(html, baseUrl) {
-  const links = [];
-  const seen = new Set();
-  const baseHost = hostOf(baseUrl);
-  let skipDepth = 0;
-  const ariaHiddenStack = [];
-  let current = null;
-
+  const coletor = criarColetorDeLinks(baseUrl);
   tokenizar(html, (token) => {
-    if (token.type === "open") {
-      const escondido = token.attrs["aria-hidden"] === "true";
-      if (SKIP_TAGS.has(token.tag) || escondido) {
-        if (!token.selfClosing) {
-          skipDepth++;
-          ariaHiddenStack.push(token.tag);
-        }
-        return;
-      }
-      if (skipDepth > 0) return;
-      if (token.tag === "a") {
-        const info = resolverUrl(token.attrs.href, baseUrl);
-        current = {
-          href: info === null ? null : info.href,
-          host: info === null ? "" : info.host,
-          parts: [],
-          imgAlt: null,
-        };
-      }
-      if (token.tag === "img" && current && !current.imgAlt) {
-        const alt = (token.attrs.alt || "").trim();
-        if (alt) current.imgAlt = alt;
-      }
-    } else if (token.type === "close") {
-      // Fecho de um bloco escondido: baixa o contador só se a tag for a que
-      // abriu o bloco. Fechar outra tag comum não pode encerrar o bloco.
-      const idxHidden = ariaHiddenStack.lastIndexOf(token.tag);
-      if (idxHidden !== -1) {
-        ariaHiddenStack.length = idxHidden;
-        if (skipDepth > 0) skipDepth--;
-        return;
-      }
-      if (SKIP_TAGS.has(token.tag)) {
-        if (skipDepth > 0) skipDepth--;
-        return;
-      }
-      if (skipDepth > 0) return;
-      if (token.tag === "a" && current) {
-        const href = current.href;
-        const host = current.host;
-        const text = decodeEntities(current.parts.join("")).replace(/\s+/g, " ").trim() || current.imgAlt || "(sem texto)";
-        current = null;
-        if (href && !seen.has(href)) {
-          seen.add(href);
-          links.push({
-            text,
-            href,
-            internal: host === baseHost,
-          });
-        }
-      }
-    } else if (token.type === "text" && current && skipDepth === 0) {
-      current.parts.push(token.value);
-    }
+    coletor.processar(token);
+    return false;
   });
-  return links;
+  return coletor.finalizar();
 }
 
 /**
@@ -1519,6 +1707,23 @@ function extrairTitulo(html) {
   return decodeEntities(html.slice(inicio, fim.index)).replace(/\s+/g, " ").trim();
 }
 
+/**
+ * Ajusta um campo do cabeçalho: uma linha só, sem espaço sobrando e com teto.
+ *
+ * O teto existe porque estes campos vão para o cabeçalho da resposta, ANTES do
+ * conteúdo e fora do maxChars. Uma página quebrada (ou maliciosa) com uma
+ * description de megabytes empurrava o texto pedido para fora da resposta.
+ */
+function caberNoCabecalho(valor, limite) {
+  const texto = valor.replace(/\s+/g, " ").trim();
+  if (texto.length <= limite) return texto;
+  // Mesmo cuidado do truncate: não cortar no meio de um par surrogado.
+  let corte = limite;
+  const ultimo = texto.charCodeAt(corte - 1);
+  if (ultimo >= 0xd800 && ultimo <= 0xdbff) corte--;
+  return texto.slice(0, corte).trimEnd() + "…";
+}
+
 export function extractMeta(html) {
   const title = extrairTitulo(html);
 
@@ -1532,8 +1737,8 @@ export function extractMeta(html) {
   //
   // A varredura é manual (indexOf de "<") e não com /<meta\b[^>]*>/gi: numa
   // página de 1,4 MB o regex custou 0,86 ms e a varredura manual 0,55 ms para
-  // exatamente o mesmo resultado — nome sem diferenciar maiúsculas, fronteira
-  // de palavra ("metadata" não é <meta>) e tag até o primeiro ">".
+  // o mesmo resultado — nome sem diferenciar maiúsculas, fronteira de palavra
+  // ("metadata" não é <meta>) e tag fechando no ">" fora de aspas.
   let description = "";
   let ogTitle = "";
   let author = "";
@@ -1541,31 +1746,16 @@ export function extractMeta(html) {
 
   let faltam = 4;
   let pos = -1;
-  while (faltam > 0 && (pos = html.indexOf("<", pos + 1)) !== -1) {
-    if (
-      (html.charCodeAt(pos + 1) | 32) !== 109 || // m
-      (html.charCodeAt(pos + 2) | 32) !== 101 || // e
-      (html.charCodeAt(pos + 3) | 32) !== 116 || // t
-      (html.charCodeAt(pos + 4) | 32) !== 97 //    a
-    ) {
-      continue;
-    }
-    const depois = html.charCodeAt(pos + 5);
-    const ehPalavra =
-      (depois >= 48 && depois <= 57) ||
-      (depois >= 65 && depois <= 90) ||
-      (depois >= 97 && depois <= 122) ||
-      depois === 95;
-    if (ehPalavra) continue;
-    const fim = html.indexOf(">", pos + 5);
+  while (faltam > 0 && (pos = proximaTag(html, "meta", pos + 1)) !== -1) {
+    const fim = fimDaTag(html, pos);
     if (fim === -1) break;
-    const attrs = parseAttrs(html.slice(pos + 5, fim));
+    const attrs = atributosDaTag(html.slice(pos, fim));
     pos = fim;
-    const chave = String(attrs.property || attrs.name || "").toLowerCase();
+    const chave = String(attrs.property || attrs.name || "").trim().toLowerCase();
     if (!chave) continue;
     const conteudo = attrs.content;
     if (conteudo === undefined) continue;
-    const valor = decodeEntities(conteudo).trim();
+    const valor = conteudo.trim();
     if (!valor) continue;
     if (!description && META_TAGS_CHAVES_DESCRICAO.has(chave)) {
       description = valor;
@@ -1587,10 +1777,12 @@ export function extractMeta(html) {
   }
 
   return {
-    title: title || ogTitle,
-    description,
-    author,
-    published: published.slice(0, 25),
+    title: caberNoCabecalho(title || ogTitle, 300),
+    description: caberNoCabecalho(description, 500),
+    author: caberNoCabecalho(author, 120),
+    // Data fica no formato curto de sempre (25 caracteres, sem reticências):
+    // é o que o cabeçalho sempre mostrou.
+    published: published.replace(/\s+/g, " ").trim().slice(0, 25),
   };
 }
 

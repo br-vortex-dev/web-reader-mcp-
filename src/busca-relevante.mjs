@@ -24,11 +24,11 @@
  *   Importa de: conversao, errors, fetch, relevancia, utils.
  */
 
-import { fetchTextDocumentoCached, validateHttpUrl, clampTimeoutMs, ensureHtml, isConteudoBruto } from "./fetch.mjs";
+import { fetchTextDocumentoCached, validateHttpUrl, clampMaxChars, clampTimeoutMs, ensureHtml, isConteudoBruto, truncate } from "./fetch.mjs";
 import { termosDaConsulta, blocosDoMarkdown, pontuarBlocos, recortarTrecho } from "./relevancia.mjs";
 import { markdownMemo, markdownCompleto, markdownInterrompida } from "./conversao.mjs";
 import { ParametroInvalidoError, LimiteExcedidoError } from "./errors.mjs";
-import { chaveCanonica, urlSemCredenciais, inteiroOuPadrao } from "./utils.mjs";
+import { chaveCanonica, urlSemCredenciais, inteiroOuPadrao, emLinha } from "./utils.mjs";
 
 // Teto de páginas da busca múltipla. Oito é o ponto em que a chamada ainda
 // responde rápido mesmo com todas frias; acima disso a IA deve dividir em
@@ -49,7 +49,15 @@ const memoDeResultado = new WeakMap();
 const MEMO_POR_PAGINA = 8;
 
 function lerMemo(payload, consulta) {
-  return memoDeResultado.get(payload)?.get(consulta);
+  const porConsulta = memoDeResultado.get(payload);
+  const resultado = porConsulta ? porConsulta.get(consulta) : undefined;
+  if (resultado) {
+    // Recém-usado vai para o fim da fila: o teto por página despeja o mais
+    // antigo, não o que acabou de ser consultado de novo.
+    porConsulta.delete(consulta);
+    porConsulta.set(consulta, resultado);
+  }
+  return resultado;
 }
 
 function guardarMemo(payload, consulta, resultado) {
@@ -130,7 +138,7 @@ function termosDaConsultaOuErro(consulta) {
   if (termos.length === 0) {
     throw new ParametroInvalidoError(
       "query",
-      "a consulta so tem palavras vazias (onde, fica, dos...); informe o assunto, ex.: 'baús'"
+      "a consulta so tem palavras vazias ou curtas (onde, fica, dos...); informe o assunto, ex.: 'baús'"
     );
   }
   return termos;
@@ -143,7 +151,8 @@ function avisoDeAchadoFraco(termos, achados) {
   if (termosVistos > Math.floor(termos.length / 2) && melhorNota >= 1.5) return "";
   return (
     `\n\nAVISO: achado fraco — ${termosVistos} de ${termos.length} termo(s) aparecem e o melhor ` +
-    `trecho tem relevancia ${melhorNota}. Se nao responder a pergunta, leia a pagina com read_page.`
+    `trecho tem relevancia ${melhorNota}. Se nao responder a pergunta, procure o termo exato com ` +
+    `find_on_page ou leia a pagina com read_page.`
   );
 }
 
@@ -154,7 +163,17 @@ export async function toolFindRelevant(args = {}) {
   const parsed = validateHttpUrl(args.url);
   const consulta = String(args.query ?? "").trim();
   if (!consulta) throw new ParametroInvalidoError("query", "informe o assunto a buscar");
+  if (consulta.length > 500) {
+    throw new ParametroInvalidoError(
+      "query",
+      "consulta com mais de 500 caracteres; informe o assunto em poucas palavras"
+    );
+  }
+  // A consulta é ecoada numa linha só: quebra de linha viraria um campo falso
+  // ("AVISO: ...") e consulta gigante empurraria o resto.
+  const consultaNaSaida = emLinha(consulta, 200);
   const timeoutMs = clampTimeoutMs(args.timeoutMs);
+  const maxChars = clampMaxChars(args.maxChars);
   // `Number(...) || 5` transformaria o 0 num pedido de 5; zero não faz sentido
   // aqui, mas lixo/ausência é que viram o padrão.
   const maxTrechos = inteiroOuPadrao(args.maxTrechos, 5, 1, 20);
@@ -166,19 +185,19 @@ export async function toolFindRelevant(args = {}) {
   const listaTermos = termos.map((t) => t.palavra).join(", ");
 
   if (resultado.achados.length === 0) {
-    return (
-      `Nenhum trecho relevante para "${consulta}" em ${resultado.finalUrl}.\n` +
-      `Termos usados (sem as palavras vazias): ${listaTermos}.\n` +
+    const saida =
+      `Nenhum trecho relevante para "${consultaNaSaida}" em ${resultado.finalUrl}.\n` +
+      `Termos usados (sem palavras vazias ou curtas): ${listaTermos}.\n` +
       `A pagina tem ${resultado.totalBlocos} bloco(s) de texto e ${resultado.conteudo.length} caracteres. ` +
-      `Tente palavras mais especificas ou leia a pagina com read_page.` +
-      aviso
-    );
+      `Tente palavras mais especificas, procure o termo exato com find_on_page ou leia a pagina com read_page.` +
+      aviso;
+    return truncate(saida, maxChars, { dicaDeBusca: false }).text;
   }
 
   const melhores = resultado.achados.slice(0, maxTrechos);
   const cabecalho =
     `# Trechos relevantes em: ${resultado.finalUrl}\n` +
-    `Consulta: "${consulta}" | termos usados: ${listaTermos}\n` +
+    `Consulta: "${consultaNaSaida}" | termos usados: ${listaTermos}\n` +
     `Trechos: ${melhores.length} de ${resultado.achados.length} bloco(s) com casamento` +
     aviso;
 
@@ -187,7 +206,10 @@ export async function toolFindRelevant(args = {}) {
     return `## ${i + 1}. relevancia ${bloco.nota}${rotuloSecao}\n${recortarTrecho(bloco.texto)}`;
   });
 
-  return cabecalho + "\n\n" + trechos.join("\n\n") + avisoDeAchadoFraco(termos, resultado.achados);
+  // Vinte trechos de 2.000 caracteres passariam de 40 mil: a resposta também
+  // tem teto. A dica de busca fica desligada porque esta JÁ é a busca.
+  const saida = cabecalho + "\n\n" + trechos.join("\n\n") + avisoDeAchadoFraco(termos, resultado.achados);
+  return truncate(saida, maxChars, { dicaDeBusca: false }).text;
 }
 
 /**
@@ -210,8 +232,16 @@ export async function toolFindRelevantMulti(args = {}) {
   }
   const consulta = String(args.query ?? "").trim();
   if (!consulta) throw new ParametroInvalidoError("query", "informe o assunto a buscar");
+  if (consulta.length > 500) {
+    throw new ParametroInvalidoError(
+      "query",
+      "consulta com mais de 500 caracteres; informe o assunto em poucas palavras"
+    );
+  }
+  const consultaNaSaida = emLinha(consulta, 200);
   const termos = termosDaConsultaOuErro(consulta);
   const timeoutMs = clampTimeoutMs(args.timeoutMs);
+  const maxChars = clampMaxChars(args.maxChars);
   const maxTrechos = inteiroOuPadrao(args.maxTrechos, 6, 1, MAX_TRECHOS_MULTI);
   const maxPorFonte = inteiroOuPadrao(args.maxPorFonte, 2, 1, 5);
 
@@ -233,7 +263,7 @@ export async function toolFindRelevantMulti(args = {}) {
         const payload = await fetchTextDocumentoCached(parsed.href, { timeoutMs });
         return { url, ok: true, payload, resultado: resultadoDaBusca(payload, consulta, termos) };
       } catch (err) {
-        return { url, ok: false, erro: String((err && err.message) || err) };
+        return { url, ok: false, erro: emLinha(String((err && err.message) || err), 200) };
       }
     })
   );
@@ -256,8 +286,8 @@ export async function toolFindRelevantMulti(args = {}) {
 
   if (escolhidos.length === 0) {
     const linhas = [
-      `Nenhum trecho relevante para "${consulta}" nas ${unicas.length} pagina(s).`,
-      `Termos usados (sem as palavras vazias): ${listaTermos}.`,
+      `Nenhum trecho relevante para "${consultaNaSaida}" nas ${unicas.length} pagina(s).`,
+      `Termos usados (sem palavras vazias ou curtas): ${listaTermos}.`,
     ];
     for (const fonte of fontes) {
       if (fonte.ok) {
@@ -268,14 +298,14 @@ export async function toolFindRelevantMulti(args = {}) {
         linhas.push(`- ${urlSemCredenciais(fonte.url)}: falhou — ${fonte.erro}`);
       }
     }
-    linhas.push(`Tente palavras mais especificas ou leia as paginas com read_page.`);
+    linhas.push(`Tente palavras mais especificas, procure o termo exato com find_on_page ou leia as paginas com read_page.`);
     for (const fonte of fontes) {
       if (fonte.ok) {
         const aviso = avisoCobertura(fonte.payload, fonte.resultado);
         if (aviso) linhas.push(aviso.trim());
       }
     }
-    return linhas.join("\n");
+    return truncate(linhas.join("\n"), maxChars, { dicaDeBusca: false }).text;
   }
 
   const grupos = new Map();
@@ -287,7 +317,7 @@ export async function toolFindRelevantMulti(args = {}) {
 
   const cabecalho =
     `# Trechos relevantes em varias paginas\n` +
-    `Consulta: "${consulta}" | termos usados: ${listaTermos}\n` +
+    `Consulta: "${consultaNaSaida}" | termos usados: ${listaTermos}\n` +
     `Paginas: ${lidas} de ${unicas.length} lidas | trechos: ${escolhidos.length} de ${candidatos.length} candidato(s)`;
 
   const secoes = [];
@@ -322,5 +352,7 @@ export async function toolFindRelevantMulti(args = {}) {
     (avisos.length ? `\n\n## Avisos de cobertura\n${avisos.join("\n")}` : "") +
     avisoDeAchadoFraco(termos, todosAchados);
 
-  return cabecalho + "\n\n" + secoes.join("\n\n") + aviso;
+  // O teto vale para a resposta inteira; a dica de busca fica desligada
+  // porque esta JÁ é a busca.
+  return truncate(cabecalho + "\n\n" + secoes.join("\n\n") + aviso, maxChars, { dicaDeBusca: false }).text;
 }

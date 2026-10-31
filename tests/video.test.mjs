@@ -22,6 +22,12 @@ import {
   analisesVideo,
   converterVtt,
   extrairObjetoApos,
+  vimeoDe,
+  procurarEmbedDeVideo,
+  escolherTrack,
+  preferenciasDeIdioma,
+  segundosDeDuracao,
+  metadadosPagina,
 } from "../src/video.mjs";
 
 let fixture;
@@ -350,4 +356,192 @@ test("contador de video no /health: releitura vira reaproveitada", { timeout: 60
   } finally {
     mcp.close();
   }
+});
+
+/* ---------- pagina HTML no lugar da legenda (link expirado/login) ---------- */
+
+// O pior defeito possivel desta ferramenta e fabricar transcricao: sair o
+// texto de uma pagina de login como se fosse a fala do video. Os dois caminhos
+// (arquivo direto e <track> de pagina) tem de negar a transcricao e dizer por que.
+test("link .vtt que cai numa pagina HTML nao vira transcricao", { timeout: 60000 }, async () => {
+  const r = await mcp.call("read_video", { url: `${fixture.url}/video/falsa.vtt`, maxChars: 8000 });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /Legenda: falsa\.vtt/, "o titulo deve citar o arquivo");
+  assert.match(r.text, /Transcricao: indisponivel — a URL devolveu uma página HTML/, "a negativa deve ser explicita");
+  assert.ok(!r.text.includes("PAGINA-DE-LOGIN"), "o texto da pagina de login nao pode vazar como transcricao");
+});
+
+test("<track> que aponta para pagina HTML: metadados ficam, transcricao e negada", { timeout: 60000 }, async () => {
+  const r = await mcp.call("read_video", { url: `${fixture.url}/video/track-html`, maxChars: 8000 });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /Video com track quebrado/, "os metadados da pagina valem mesmo com a legenda quebrada");
+  assert.match(r.text, /Transcricao: indisponivel — a plataforma devolveu uma página HTML no lugar da legenda/);
+  assert.ok(!r.text.includes("PAGINA-DE-LOGIN"), "o texto da pagina de login nao pode vazar como transcricao");
+});
+
+test("legenda servida como text/html e reconhecida pela cara do corpo", { timeout: 60000 }, async () => {
+  const r = await mcp.call("read_video", { url: `${fixture.url}/video/mal-rotulada.vtt`, maxChars: 8000 });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /\[0:01\] Legenda com rotulo errado\./, "o corpo WEBVTT vence o content-type errado");
+});
+
+test("tags que so comecam como <video>/<track>/<meta> nao contam como video", { timeout: 60000 }, async () => {
+  const r = await mcp.call("read_video", { url: `${fixture.url}/video/falsos`, maxChars: 8000 });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /sem v[ií]deo identificado/i, "video-js/tracking/metadata nao sao video");
+  assert.match(r.text, /read_page/, "deve apontar a ferramenta certa");
+});
+
+/* ---------- deteccao e escolha de faixa ---------- */
+
+test("vimeoDe: links de canal, grupo, album e on-demand trazem o ID do video", () => {
+  assert.deepEqual(vimeoDe("https://vimeo.com/channels/staffpicks/76979871"), { id: "76979871", hash: null });
+  assert.deepEqual(vimeoDe("https://vimeo.com/groups/shortfilms/videos/76979871"), { id: "76979871", hash: null });
+  assert.deepEqual(vimeoDe("https://vimeo.com/album/12345/video/76979871"), { id: "76979871", hash: null });
+  assert.deepEqual(vimeoDe("https://vimeo.com/ondemand/serie/76979871"), { id: "76979871", hash: null });
+  assert.deepEqual(vimeoDe("https://vimeo.com/channels/staffpicks/76979871/abc123"), {
+    id: "76979871",
+    hash: "abc123",
+  });
+  assert.equal(vimeoDe("https://vimeo.com/blog/123456/meu-post"), null, "slug numerico de blog nao e video");
+});
+
+test("procurarEmbedDeVideo: src protocolo-relativo resolve e relativo comum nao confunde", () => {
+  const e = procurarEmbedDeVideo(
+    '<iframe src="//www.youtube.com/embed/dQw4w9WgXcQ"></iframe>',
+    "https://blog.exemplo.com/post"
+  );
+  assert.equal(e?.tipo, "youtube");
+  assert.equal(e.id, "dQw4w9WgXcQ");
+
+  const semBase = procurarEmbedDeVideo('<iframe src="//player.vimeo.com/video/76979871"></iframe>');
+  assert.equal(semBase?.tipo, "vimeo", "sem base explicita, protocolo-relativo ainda resolve");
+  assert.equal(semBase.id, "76979871");
+
+  assert.equal(
+    procurarEmbedDeVideo('<iframe src="/player/video/76979871"></iframe>', "https://blog.exemplo.com/"),
+    null,
+    "caminho relativo do blog nao vira player do Vimeo"
+  );
+});
+
+test("escolherTrack: o idioma da pessoa manda mais que manual x automatica", () => {
+  const tracks = [
+    { lang: "en", kind: "asr", nome: "EN auto", url: "u1" },
+    { lang: "en", kind: "manual", nome: "EN", url: "u2" },
+    { lang: "pt", kind: "asr", nome: "PT auto", url: "u3" },
+  ];
+  // Sem idioma pedido: pt-BR, pt, en. A legenda pt automatica vale mais que a
+  // en manual — antes a conta somava o bonus de manual e trocava o idioma.
+  assert.equal(escolherTrack(tracks, preferenciasDeIdioma(null))?.url, "u3");
+  // Com idioma pedido, ele vence mesmo sendo automatico.
+  assert.equal(escolherTrack(tracks, preferenciasDeIdioma("en"))?.url, "u2");
+  // Mesmo idioma: manual continua ganhando da automatica (desempate).
+  assert.equal(escolherTrack(tracks.slice(0, 2), ["en"])?.url, "u2");
+});
+
+test("segundosDeDuracao: ISO com fracao de segundo arredonda para inteiro", () => {
+  assert.equal(segundosDeDuracao("PT4M13.5S"), 254);
+  assert.equal(segundosDeDuracao("PT1H2M3.4S"), 3723);
+  assert.equal(segundosDeDuracao("PT0.5S"), 1);
+});
+
+test("metadadosPagina: embedUrl do JSON-LD e exposto para a leitura seguir", () => {
+  const html =
+    '<!DOCTYPE html><html><head><script type="application/ld+json">' +
+    JSON.stringify({
+      "@type": "VideoObject",
+      name: "Documentario",
+      embedUrl: "https://www.youtube.com/embed/dQw4w9WgXcQ",
+    }) +
+    "</script></head><body><p>Texto.</p></body></html>";
+  const meta = metadadosPagina(html, "https://blog.exemplo.com/doc");
+  assert.equal(meta.titulo, "Documentario");
+  assert.equal(meta.embedUrl, "https://www.youtube.com/embed/dQw4w9WgXcQ");
+  assert.equal(meta.temVideo, true);
+});
+
+test("montarSaidaVideo: ao vivo e faixa sem srclang saem legiveis", () => {
+  const saida = montarSaidaVideo({
+    urlFinal: "https://www.youtube.com/watch?v=x",
+    plataforma: "YouTube",
+    titulo: "Ao vivo agora",
+    isLive: true,
+    tracks: [
+      { lang: "", nome: "Legendado", kind: "manual" },
+      { lang: "en", nome: "", kind: "asr" },
+    ],
+    transcricao: { indisponivel: "teste" },
+    maxChars: 8000,
+  });
+  assert.match(saida, /\nAo vivo: sim \(a transcricao pode nao existir\)/);
+  assert.match(saida, /\nLegendas na plataforma: Legendado \(manual\), en \(automatica\)/);
+});
+
+test("montarSaidaVideo: titulo/canal com quebra de linha nao quebram o cabecalho", () => {
+  const saida = montarSaidaVideo({
+    urlFinal: "https://exemplo.com/v",
+    plataforma: "Site\nGrande",
+    titulo: "Titulo\ncom quebra",
+    canal: "Canal\nGrande",
+    transcricao: { indisponivel: "teste" },
+    maxChars: 8000,
+  });
+  assert.match(saida, /^# Titulo com quebra\n/, "o titulo fica numa linha so");
+  assert.match(saida, /\nPlataforma: Site Grande\n/);
+  assert.match(saida, /\nCanal: Canal Grande\n/);
+});
+
+test("montarSaidaVideo: lista de faixas cortada avisa quantas ficaram de fora", () => {
+  const tracks = Array.from({ length: 14 }, (_, i) => ({ lang: `l${i}`, nome: "", kind: "manual" }));
+  const saida = montarSaidaVideo({
+    urlFinal: "https://exemplo.com/v",
+    plataforma: "Site",
+    titulo: "Muitas faixas",
+    tracks,
+    transcricao: { indisponivel: "teste" },
+    maxChars: 8000,
+  });
+  assert.match(saida, /l11 \(manual\) \(\+2 nao listadas\)/);
+});
+
+/* ---------- leitura de HTML: aspas, data-* e sinonimos de tipo ---------- */
+
+test("procurarEmbedDeVideo: '>' dentro de atributo nao corta a tag", () => {
+  const e = procurarEmbedDeVideo(
+    '<iframe title="a > b" src="https://player.vimeo.com/video/76979871"></iframe>'
+  );
+  assert.equal(e?.tipo, "vimeo");
+  assert.equal(e.id, "76979871");
+});
+
+test("procurarEmbedDeVideo: src nao e confundido com data-src", () => {
+  const e = procurarEmbedDeVideo(
+    '<iframe data-src="https://exemplo.com/publicidade" src="https://www.youtube.com/embed/dQw4w9WgXcQ"></iframe>'
+  );
+  assert.equal(e?.id, "dQw4w9WgXcQ");
+});
+
+test("metadadosPagina: @type como URL completa do schema.org conta como video", () => {
+  const html =
+    '<!DOCTYPE html><html><head><script type="application/ld+json">' +
+    JSON.stringify({ "@type": "https://schema.org/VideoObject", name: "Doc" }) +
+    "</script></head><body><p>Texto.</p></body></html>";
+  const meta = metadadosPagina(html, "https://blog.exemplo.com/");
+  assert.equal(meta.temVideo, true);
+  assert.equal(meta.titulo, "Doc");
+});
+
+test("metadadosPagina: autor em objeto/lista nao vira [object Object]", () => {
+  const comObjeto =
+    '<script type="application/ld+json">' +
+    JSON.stringify({ "@type": "VideoObject", name: "A", author: { "@id": "x" } }) +
+    "</script>";
+  assert.equal(metadadosPagina(comObjeto, "https://e.com/").canal, "");
+
+  const comLista =
+    '<script type="application/ld+json">' +
+    JSON.stringify({ "@type": "VideoObject", name: "B", author: [{ name: "Ana" }, { name: "Bia" }] }) +
+    "</script>";
+  assert.equal(metadadosPagina(comLista, "https://e.com/").canal, "Ana, Bia");
 });

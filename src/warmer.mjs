@@ -9,12 +9,12 @@
  *   o aquecedor, essa primeira leitura encontra a entrada renovada.
  *
  * O QUE ELE NÃO FAZ
- *   Não busca URLs que ninguém pediu, não aquece página que não CABE no cache
- *   (acima do teto de uma entrada, aquecer seria baixar para descartar) e não
- *   compete com o tráfego: a rodada é serial, com poucas URLs e prazo próprio.
- *   Desligado por padrão (CACHE_WARMER=1 liga; produção liga no render.yaml),
- *   porque fazer chamadas de rede por conta própria é comportamento que a
- *   suíte sem a env não deve assumir.
+ *   Não busca URLs que ninguém pediu, não aquece página que ele não consegue
+ *   baixar inteira (acima do teto de download, aquecer seria baixar para
+ *   descartar) e não compete com o tráfego: a rodada é serial, com poucas URLs
+ *   e prazo próprio. Desligado por padrão (CACHE_WARMER=1 liga; produção liga
+ *   no render.yaml), porque fazer chamadas de rede por conta própria é
+ *   comportamento que a suíte sem a env não deve assumir.
  *
  * QUEM USA
  *   tools.mjs registra cada leitura concluída; server.js (modo HTTP) liga o
@@ -23,7 +23,6 @@
  */
 
 import {
-  CACHE_MAX_ENTRY_BYTES,
   CACHE_TTL_MS,
   CACHE_WARMER,
   CACHE_WARMER_INTERVAL_MS,
@@ -32,6 +31,7 @@ import {
   CACHE_WARMER_MAX_URLS,
   CACHE_WARMER_MIN_PEDIDOS,
   CACHE_WARMER_TIMEOUT_MS,
+  MAX_RESPONSE_BYTES,
   SERVER_NAME,
 } from "./config.mjs";
 import { chaveCanonica } from "./utils.mjs";
@@ -51,13 +51,15 @@ let emRodada = false;
 
 /**
  * Registra UMA leitura concluída de uma página. Só entra no placar o que pode
- * ser aquecido: página acima do teto de uma entrada do cache nunca ficaria
- * quente, e um corte sem tamanho declarado não diz se a página cabe.
+ * ser aquecido: o aquecedor revalida pelo caminho do read_page, com o teto de
+ * download de MAX_RESPONSE_BYTES. Página acima dele falharia depois de baixar
+ * o teto inteiro, rodada após rodada — por isso o tamanho declarado (medido
+ * numa leitura cortada) também precisa caber nesse teto.
  */
 export function registrarPedidoQuente(url, payload) {
   if (!CACHE_WARMER) return;
   const tamanho = payload.bytesDeclarados || (payload.cortado ? 0 : payload.bytes);
-  if (!tamanho || tamanho > CACHE_MAX_ENTRY_BYTES) return;
+  if (!tamanho || tamanho > MAX_RESPONSE_BYTES) return;
   const chave = chaveCanonica(url);
   let info = pedidos.get(chave);
   if (info) {

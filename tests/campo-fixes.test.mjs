@@ -97,6 +97,9 @@ test("BUG-3: read_dynamic_page nao substitui SSR rico por JSON", async () => {
   const bloco = blocosDeCodigo(r.text).find((b) => b.includes("def soma"));
   assert.ok(bloco, `bloco de codigo perdido: ${r.text.slice(0, 400)}`);
   assert.equal(bloco, "def soma(a, b):\n    return a + b\n");
+  // O rotulo tem de dizer que os dados embutidos NAO foram procurados —
+  // "nao substituiram" dava a entender que tinham sido tentados e perdido.
+  assert.match(r.text, /dados embutidos nao foram extraidos/);
 });
 
 // ------------------------------- BUG-5 --------------------------------- //

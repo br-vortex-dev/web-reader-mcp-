@@ -14,9 +14,10 @@
  *
  * O que ela NÃO faz (honestidade acima de tudo):
  * - Não lê PDF escaneado (imagem) — não há OCR.
- * - Não resolve fonte com encoding próprio (subset/CID) em todos os casos:
- *   quando o PDF usa mapa `ToUnicode`, a tabela é aplicada; quando não há mapa
- *   nenhum, os glifos saem como estão e a saída declara a limitação.
+ * - Não aplica o mapa ToUnicode nem o encoding das fontes: quando o PDF
+ *   guarda o texto em código de glifo (subset/CID), a saída pode trazer
+ *   caracteres trocados. PDF criptografado e escaneado são avisados com o
+ *   motivo próprio; a saída de texto vazio declara a limitação.
  *
  * O QUE ENTRA / O QUE SAI
  *   Entra: a URL de um PDF público.
@@ -35,10 +36,21 @@ import { fetchPdfCached, truncate, clampTimeoutMs, validateHttpUrl } from "./fet
 // Assinatura de arquivo PDF, no começo do buffer.
 const ASSINATURA = "%PDF-";
 
-/** Um buffer começa com a assinatura de um PDF? */
+/**
+ * Um buffer começa com a assinatura de um PDF? O Acrobat tolera BOM e espaço
+ * em branco antes do cabeçalho (arquivo gerado por ferramenta desleixada), e
+ * recusar aqui transformaria um PDF legível em "não reconhecido".
+ */
 export function parecePdf(buffer) {
   if (!buffer || buffer.length < 5) return false;
-  return buffer.subarray(0, 5).toString("latin1") === ASSINATURA;
+  let i = 0;
+  if (buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) i = 3;
+  while (i < buffer.length && i < 1024) {
+    const b = buffer[i];
+    if (b !== 0x20 && b !== 0x0a && b !== 0x0d && b !== 0x09) break;
+    i++;
+  }
+  return buffer.subarray(i, i + 5).toString("latin1") === ASSINATURA;
 }
 
 /**
@@ -49,9 +61,14 @@ export function parecePdf(buffer) {
  * gerando 7.695 exceções de zlib que custavam 95% do tempo do extrator.
  */
 
-/** zlib: CMF/FLG válidos (método 8 e o checksum de 16 bits fechando). */
+/** zlib: CMF/FLG válidos (método 8, janela até 32 KB e checksum de 16 bits). */
 function ehZlib(buf) {
-  return buf.length > 1 && (buf[0] & 0x0f) === 8 && (((buf[0] << 8) | buf[1]) % 31) === 0;
+  return (
+    buf.length > 1 &&
+    (buf[0] & 0x0f) === 8 &&
+    (buf[0] >> 4) <= 7 &&
+    (((buf[0] << 8) | buf[1]) % 31) === 0
+  );
 }
 
 /** gzip: número mágico 1f 8b. */
@@ -91,12 +108,28 @@ function inflar(buf) {
 }
 
 /**
+ * Fatia o DICIONÁRIO do objeto que contém o "stream" na posição dada.
+ *
+ * Uma janela fixa de 512 bytes pegava o RABO DO OBJETO ANTERIOR quando o
+ * stream de antes era curto (imagem pequena cabe inteira na janela): o
+ * `/Subtype /Image` de lá marcava o content stream seguinte como imagem e o
+ * texto era descartado. Cortar a partir do último cabeçalho "N G obj" isola o
+ * dicionário deste objeto. A janela de 4 KB comporta dicionário grande; se
+ * nenhum cabeçalho couber nela, cai na janela curta de antes.
+ */
+function dicionarioDoStream(buffer, posStream) {
+  const janela = buffer.subarray(Math.max(0, posStream - 4096), posStream).toString("latin1");
+  const cabecalho = [...janela.matchAll(/\d+\s+\d+\s+obj\b/g)].pop();
+  return cabecalho ? janela.slice(cabecalho.index + cabecalho[0].length) : janela.slice(-512);
+}
+
+/**
  * Coleta os pares "stream ... endstream" do arquivo cru.
  *
- * Devolve também o DICIONÁRIO do objeto (os bytes logo antes de "stream") e se
- * ele declara `/FlateDecode`. Isso evita tentar descompressão em stream que não
- * é comprimido: num PDF real a maioria não é, e cada tentativa frustrada custa
- * uma exceção de zlib.
+ * Devolve também o DICIONÁRIO do objeto, se ele declara `/FlateDecode` (evita
+ * tentar descompressão em stream que não é comprimido: num PDF real a maioria
+ * não é) e se é um `/ObjStm` (onde as páginas de PDF 1.5+ moram). Imagem e
+ * xref ficam de fora: não têm texto.
  */
 function streamsDoPdf(buffer) {
   const inicio = Buffer.from("stream");
@@ -106,48 +139,108 @@ function streamsDoPdf(buffer) {
   while (i < buffer.length) {
     const s = buffer.indexOf(inicio, i);
     if (s === -1) break;
-    const e = buffer.indexOf(fim, s + inicio.length);
-    if (e === -1) break;
+    // "endstream" termina com "stream": depois de um stream cujo conteúdo
+    // tinha a palavra "endstream" por acaso, o rabo do marcador órfão não
+    // pode ser lido como começo de um stream novo (o dado virava lixo até o
+    // próximo "endstream", engolindo objetos inteiros).
+    if (s >= 3 && buffer.subarray(s - 3, s).toString("latin1") === "end") {
+      i = s + inicio.length;
+      continue;
+    }
+    const dict = dicionarioDoStream(buffer, s);
     // pula o CR/LF logo após "stream"
     let ini = s + inicio.length;
     if (buffer[ini] === 0x0d) ini++;
     if (buffer[ini] === 0x0a) ini++;
-    // O dicionário mora ANTES do "stream". 512 bytes cobrem os dicionários
-    // reais com folga; olhar mais longe só custa tempo.
-    const dicIni = Math.max(0, s - 512);
-    const dict = buffer.subarray(dicIni, s).toString("latin1");
-    out.push({
-      dado: buffer.subarray(ini, e),
-      declaraFlate: dict.includes("/FlateDecode"),
-      declaraSemFiltro: !/\/Filter\s/.test(dict),
-    });
-    i = e + fim.length;
+
+    let dado = null;
+    let depois = -1;
+    // /Length direto no dicionário dá o fim EXATO. Sem ele, um stream
+    // comprimido que contenha os bytes "endstream" por acaso era cortado no
+    // meio. O último /Length antes do "stream" é o deste objeto; a checagem
+    // de "endstream" logo depois confirma que o número não é mentira.
+    const tamanho = [...dict.matchAll(/\/Length\s+(\d+)(?!\s+\d+\s+R)/g)].pop();
+    if (tamanho) {
+      const fimDeclarado = ini + Number(tamanho[1]);
+      if (fimDeclarado <= buffer.length) {
+        let k = fimDeclarado;
+        while (k < buffer.length && (buffer[k] === 0x0d || buffer[k] === 0x0a || buffer[k] === 0x20 || buffer[k] === 0x09)) k++;
+        if (buffer.subarray(k, k + fim.length).toString("latin1") === "endstream") {
+          dado = buffer.subarray(ini, fimDeclarado);
+          depois = k + fim.length;
+        }
+      }
+    }
+    if (!dado) {
+      const e = buffer.indexOf(fim, ini);
+      if (e === -1) {
+        // "stream" sem "endstream" correspondente: pode ser a palavra dentro
+        // do binário de um stream anterior. Segue procurando em vez de
+        // abandonar o arquivo inteiro (o próximo stream pode ser o bom).
+        i = s + inicio.length;
+        continue;
+      }
+      dado = buffer.subarray(ini, e);
+      depois = e + fim.length;
+    }
+    // Imagem e tabela de referências cruzadas não têm texto: descomprimi-las
+    // só gastaria CPU e memória (uma imagem comprimida pode inflar dezenas de
+    // MB) para depois ser descartada.
+    const binario = /\/Subtype\s*\/Image|\/Type\s*\/XRef|\/DCTDecode|\/JPXDecode|\/CCITTFaxDecode|\/JBIG2Decode/.test(dict);
+    if (dado.length && !binario) {
+      out.push({ dado, declaraFlate: dict.includes("/FlateDecode"), ehObjStm: /\/Type\s*\/ObjStm/.test(dict) });
+    }
+    i = depois;
   }
   return out;
 }
 
-/** Desescapa uma string literal de PDF: \( \) \\ \n \ddd. */
+/**
+ * Desescapa uma string literal de PDF: \( \) \\ \n \ddd.
+ *
+ * A barra invertida no FIM da linha é continuação (o PDF parte uma string
+ * longa em duas linhas físicas) e não entra no texto. Escape desconhecido
+ * perde a barra e mantém o caractere, como manda a especificação.
+ */
 function desescapar(s) {
-  return s
-    .replace(/\\([nrtbf])/g, (_, c) => ({ n: "\n", r: "\r", t: "\t", b: "", f: "" })[c] ?? "")
-    .replace(/\\([0-7]{1,3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)))
-    .replace(/\\([()\\])/g, "$1");
+  // Uma passada só: o que um escape PRODUZ não pode ser lido como escape por
+  // uma regra seguinte (um octal que gera "\" comeria o caractere vizinho).
+  return s.replace(/\\(?:([nrtbf])|([0-7]{1,3})|((?:\r\n|\r|\n))|(.))/gs, (_, letra, octal, quebra, outro) => {
+    if (letra) return { n: "\n", r: "\r", t: "\t", b: "", f: "" }[letra] ?? "";
+    // O octal de PDF é um BYTE: \777 = 511 não existe em Latin-1.
+    if (octal) return String.fromCharCode(parseInt(octal, 8) & 0xff);
+    if (quebra) return "";
+    return outro;
+  });
 }
 
-/** Converte uma string hexadecimal `<...>` em texto. */
-function deHex(hexBruto) {
-  let hex = hexBruto.replace(/\s+/g, "");
-  if (hex.length % 2) hex += "0";
+/**
+ * Converte uma string hexadecimal `<...>` em texto. Com número ímpar de
+ * dígitos, o último dígito é o NIBBLE BAIXO do último byte (`<ABC>` = AB 0C);
+ * preencher à direita dava C0 e trocava o caractere.
+ */
+export function deHex(hexBruto) {
+  const hex = hexBruto.replace(/\s+/g, "");
   let r = "";
   for (let k = 0; k < hex.length; k += 2) {
-    r += String.fromCharCode(parseInt(hex.slice(k, k + 2), 16));
+    const par = hex.slice(k, k + 2);
+    r += String.fromCharCode(parseInt(par.length === 1 ? `0${par}` : par, 16));
   }
   return r;
 }
 
-/** Um content stream tem operadores de texto; fonte, imagem e metadado não. */
+/**
+ * Um content stream tem operadores de texto; fonte, imagem e metadado não.
+ * A checagem é por PALAVRA: procurar "BT" solto casava dentro de "ABORT" e de
+ * binário qualquer, e um stream que não é texto virava transcrição.
+ */
 function ehContentStream(txt) {
-  return txt.includes("BT") && (txt.includes("Tj") || txt.includes("TJ"));
+  if (!/\bBT\b/.test(txt)) return false;
+  // Tj/TJ são o caminho comum. Há PDFs que desenham texto só com os
+  // operadores de aspas (' e "), que também consomem uma string — e ficavam
+  // de fora. Fora de string, aspas só aparecem como operador (o tokenizador
+  // consome as strings inteiras antes).
+  return /\bTj\b|\bTJ\b|[\s)]['"]/.test(txt);
 }
 
 /**
@@ -156,7 +249,8 @@ function ehContentStream(txt) {
  * A máquina tem uma pilha de operandos e um interpretador dos operadores que
  * importam para TEXTO:
  *   Tf   — seleciona a fonte e o TAMANHO (escala dos saltos de espaço);
- *   Td/TD — move o cursor; `ty != 0` é nova linha, `tx` grande é espaço;
+ *   Td/TD — move o cursor; salto vertical grande é nova linha, horizontal
+ *           grande é espaço;
  *   Tm   — matriz de texto; a ordenada (`f`) que mudou é nova linha;
  *   T*   — nova linha;
  *   Tj / ' / " — desenha uma string;
@@ -166,17 +260,75 @@ function ehContentStream(txt) {
 /**
  * O padrão de UMA passada de tokenização de content stream.
  *
- * As alternativas, em ordem: string literal `(...)`, string hexadecimal
- * `<...>`, número, nome `/Nome`, abertura/fechamento de array e operador
- * (Tj, TJ, Td...). Tudo que não casa é ruído e fica de fora.
+ * As alternativas, em ordem: comentário `%`, abertura de string literal `(`,
+ * string hexadecimal `<...>`, número, nome `/Nome`, abertura/fechamento de
+ * array e operador (Tj, TJ, Td...). Tudo que não casa é ruído e fica de fora.
+ *
+ * O "(" é capturado SOZINHO, sem casar a string inteira: a regex não conta
+ * aninhamento e, em `(Ola (mundo)!)`, casaria só `(mundo)` — perdendo o texto
+ * de fora. Quem lê a string até o fechamento de verdade é lerStringLiteral.
  */
-const RE_TOKEN_CONTENT = /\((?:\\.|[^\\()])*\)|<[0-9A-Fa-f\s]*>|[+-]?(?:\d+\.?\d*|\.\d+)|\/[^\s/<>[\]()]+|\[|\]|[A-Za-z'*"][A-Za-z0-9'*"]*/g;
+const RE_TOKEN_CONTENT = /%[^\r\n]*|\(|<[0-9A-Fa-f\s]*>|[+-]?(?:\d+\.?\d*|\.\d+)|\/[^\s/<>[\]()]+|\[|\]|[A-Za-z'*"][A-Za-z0-9'*"]*/g;
 
-/** Ajuste de kerning abaixo deste fator do tamanho da fonte é espaço. */
-const FATOR_KERNING_ESPACO = 0.2;
+/**
+ * Ajuste de kerning que vale como espaço entre palavras.
+ *
+ * O número do TJ é em MILÉSIMOS de em: -1000 = um corpo inteiro. O limiar
+ * antigo (fonte × 0,2) virava -2,4 num corpo 12 e tratava kerning normal
+ * (-20, -50) como espaço — "Kerning" saía "Ker ning". Espaço de verdade fica
+ * em torno de -250; -100 separa os dois sem inventar espaço.
+ */
+const LIMIAR_ESPACO_TJ = -100;
 
 /** Diferença de ordenada (em Tm) acima deste fator do corpo é nova linha. */
 const FATOR_LINHA_TM = 0.5;
+
+/**
+ * Salto horizontal no Td acima deste fator do corpo é espaço entre palavras:
+ * muitos geradores posicionam cada palavra com Td. Meio corpo fica acima do
+ * avanço de um caractere comum e abaixo do salto até a palavra seguinte; se o
+ * limite fosse o mesmo do kerning, texto posicionado letra a letra ganharia
+ * espaço entre as letras.
+ */
+const FATOR_ESPACO_TD = 0.5;
+
+/**
+ * Salto VERTICAL no Td acima deste fator do corpo é nova linha. O Td com
+ * ty != 0 virava quebra sempre, e um ajuste de meio ponto (sobrescrito,
+ * correção óptica) partia a palavra no meio.
+ */
+const FATOR_LINHA_TD = 0.5;
+
+/**
+ * Lê uma string literal `(...)` a partir do "(", respeitando escapes e
+ * parênteses ANINHADOS (PDF permite `(a (b) c)`). Devolve o texto ainda
+ * escapado e a posição logo depois do ")" que fecha de verdade.
+ */
+function lerStringLiteral(txt, inicio) {
+  let profundidade = 0;
+  let valor = "";
+  for (let i = inicio; i < txt.length; i++) {
+    const c = txt[i];
+    if (c === "\\") {
+      valor += c;
+      if (i + 1 < txt.length) valor += txt[++i];
+      continue;
+    }
+    if (c === "(") {
+      profundidade++;
+      if (profundidade > 1) valor += c;
+      continue;
+    }
+    if (c === ")") {
+      profundidade--;
+      if (profundidade === 0) return { valor, fim: i + 1 };
+      valor += c;
+      continue;
+    }
+    valor += c;
+  }
+  return { valor, fim: txt.length };
+}
 
 /**
  * Lê o `content stream` de uma página e devolve o TEXTO, na ordem em que foi
@@ -197,7 +349,13 @@ const FATOR_LINHA_TM = 0.5;
 function textoDoContent(txt) {
   const out = [];
   let tamanhoFonte = 12;
-  let ultimoY = null;
+  // Posição vertical ATUAL (Td é relativo; Tm é absoluto) e a de onde o
+  // último texto foi DESENHADO. Comparar as duas é o que separa linhas mesmo
+  // quando um bloco usa Td e o seguinte usa Tm — foi assim que "1
+  // Introduction" saiu colado em "Recurrent" num PDF real do arXiv.
+  let yAtual = 0;
+  let ultimoYDesenhado = null;
+  let entrelinha = null;
   let pilha = [];
 
   const espaco = () => {
@@ -223,41 +381,72 @@ function textoDoContent(txt) {
         if (typeof n === "number" && n > 0) tamanhoFonte = n;
         return;
       }
+      case "BT":
+        // A matriz de texto volta à identidade: o próximo Td/Tm parte de 0.
+        yAtual = 0;
+        entrelinha = null;
+        return;
+      case "TL": {
+        const n = ultimoDe("number");
+        if (typeof n === "number") entrelinha = n;
+        return;
+      }
       case "Td":
       case "TD": {
         const nums = numeros();
-        if ((nums[nums.length - 1] ?? 0) !== 0) quebra();
+        const ty = nums[nums.length - 1] ?? 0;
+        const tx = nums[nums.length - 2] ?? 0;
+        yAtual += ty;
+        // Só o TD define a entrelinha (TL); o Td apenas move.
+        if (operador === "TD" && ty !== 0) entrelinha = -ty;
+        if (ultimoYDesenhado !== null && Math.abs(yAtual - ultimoYDesenhado) > tamanhoFonte * FATOR_LINHA_TD) {
+          quebra();
+        } else if (Math.abs(tx) > tamanhoFonte * FATOR_ESPACO_TD) {
+          espaco();
+        }
         return;
       }
       case "Tm": {
-        const nums = numeros();
-        const f = nums[nums.length - 1];
-        if (ultimoY !== null && typeof f === "number" && Math.abs(f - ultimoY) > tamanhoFonte * FATOR_LINHA_TM) {
+        const numerosDaMatriz = numeros();
+        const novaY = numerosDaMatriz[numerosDaMatriz.length - 1];
+        if (typeof novaY !== "number") return;
+        yAtual = novaY;
+        // Só a ordenada decide: PDFs CJK posicionam caractere a caractere com
+        // Tm, e abrir espaço a cada salto horizontal estragaria o texto.
+        if (ultimoYDesenhado !== null && Math.abs(novaY - ultimoYDesenhado) > tamanhoFonte * FATOR_LINHA_TM) {
           quebra();
         }
-        if (typeof f === "number") ultimoY = f;
         return;
       }
       case "T*":
         quebra();
+        yAtual -= entrelinha === null ? tamanhoFonte * 1.2 : entrelinha;
+        ultimoYDesenhado = yAtual;
         return;
       case "Tj": {
         const str = ultimoDe("string");
         if (str) out.push(str);
+        ultimoYDesenhado = yAtual;
         return;
       }
       case "'":
       case '"': {
         quebra();
+        yAtual -= entrelinha === null ? tamanhoFonte * 1.2 : entrelinha;
         const str = ultimoDe("string");
         if (str) out.push(str);
+        ultimoYDesenhado = yAtual;
         return;
       }
       case "TJ": {
+        let desenhou = false;
         for (const v of pilha) {
-          if (typeof v === "string") out.push(v);
-          else if (typeof v === "number" && v < -tamanhoFonte * FATOR_KERNING_ESPACO) espaco();
+          if (typeof v === "string") {
+            out.push(v);
+            desenhou = true;
+          } else if (typeof v === "number" && v < LIMIAR_ESPACO_TJ) espaco();
         }
+        if (desenhou) ultimoYDesenhado = yAtual;
         return;
       }
       default:
@@ -272,9 +461,17 @@ function textoDoContent(txt) {
     const t = tok[0];
     const c0 = t[0];
 
+    // --- comentário (% até o fim da linha): não é texto nem operador ---
+    if (c0 === "%") continue;
+
     // --- operandos: empilham e seguem ---
     if (c0 === "(") {
-      pilha.push(desescapar(t.slice(1, -1)));
+      // O "(" veio sozinho da tokenização; quem lê a string (com parênteses
+      // aninhados e escapes) é lerStringLiteral, e o laço volta de onde ele
+      // parou.
+      const literal = lerStringLiteral(txt, tok.index);
+      pilha.push(desescapar(literal.valor));
+      RE_TOKEN_CONTENT.lastIndex = literal.fim;
       continue;
     }
     if (c0 === "<") {
@@ -306,6 +503,9 @@ function textoDoContent(txt) {
 function normalizar(texto) {
   return texto
     .replace(/\r\n?/g, "\n")
+    // Bytes de controle vindos de stream binário falso-positivo (fonte CID,
+    // imagem) não são texto: viram espaço em vez de sujar a saída.
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ")
     .replace(/[ \t]+/g, " ")
     .replace(/ ?\n ?/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
@@ -327,7 +527,13 @@ export function extrairTextoPdf(buffer) {
   const streams = streamsDoPdf(buffer);
   let contentStreams = 0;
   let texto = "";
-  for (const { dado, declaraFlate } of streams) {
+  // A árvore de páginas é a fonte oficial do total: enxerga páginas dentro de
+  // object stream (PDF 1.5+) e não conta objetos de página duplicados que
+  // sobraram de uma atualização incremental (um PDF de 15 páginas saía como
+  // 30). Sem árvore legível, a contagem por objetos é o plano B.
+  let paginasNaArvore = contarPaginasPelaArvore(buffer.toString("latin1"));
+  let paginasEmObjStm = 0;
+  for (const { dado, declaraFlate, ehObjStm } of streams) {
     // Teto de texto: um PDF pode ter milhares de streams de texto; sem este
     // corte o acumulador cresce sem limite antes de a resposta ser truncada.
     if (texto.length >= MAX_TEXTO_PDF) break;
@@ -343,14 +549,23 @@ export function extrairTextoPdf(buffer) {
     // comprimido com cabeçalho atípico.
     const cabe = ehZlib(dado) || ehGzip(dado);
     const usavel = cabe || declaraFlate ? inflar(dado) || dado : dado;
-    const txt = usavel.toString("latin1");
+    // Teto por stream: um único stream inflado de 64 MB (bomba de deflate)
+    // não pode virar uma string maior que o teto TOTAL do texto.
+    const txt = usavel.toString("latin1", 0, Math.min(usavel.length, MAX_TEXTO_PDF));
+    if (cabe && ehObjStm) {
+      paginasEmObjStm += contarPaginasEmTexto(txt);
+      paginasNaArvore = Math.max(paginasNaArvore, contarPaginasPelaArvore(txt));
+    }
     if (!ehContentStream(txt)) continue;
     contentStreams++;
-    texto += textoDoContent(txt);
+    const pedaco = textoDoContent(txt);
+    // Cada content stream costuma ser uma PÁGINA: sem a quebra na emenda, o
+    // fim de uma e o começo da outra saíam colados ("...fimComeco...").
+    if (pedaco) texto += (texto && !texto.endsWith("\n") ? "\n" : "") + pedaco;
   }
 
   const limpo = normalizar(texto).slice(0, MAX_TEXTO_PDF);
-  const paginas = contarPaginas(buffer);
+  const paginas = paginasNaArvore > 0 ? paginasNaArvore : contarPaginas(buffer) + paginasEmObjStm;
 
   return {
     text: limpo,
@@ -390,13 +605,79 @@ function contarPaginas(buffer) {
   return n;
 }
 
+/**
+ * Total de páginas pela ÁRVORE de páginas (`/Type /Pages` + `/Count`).
+ *
+ * O `/Count` da raiz é o número oficial de páginas e resolve dois casos que a
+ * contagem de objetos erra: página dentro de object stream (PDF 1.5+) e
+ * objeto de página duplicado (sobra de atualização incremental). Entre os
+ * nós, vale o MAIOR Count: o da raiz é o total, os dos filhos são subtotais.
+ * A janela inclui a lista /Kids, que pode ser longa num documento grande.
+ */
+function contarPaginasPelaArvore(texto) {
+  let maior = 0;
+  let i = 0;
+  while ((i = texto.indexOf("/Type", i)) !== -1) {
+    let j = i + 5;
+    while (j < texto.length && (texto[j] === " " || texto[j] === "\n" || texto[j] === "\r" || texto[j] === "\t")) {
+      j++;
+    }
+    if (texto[j] === "/" && texto.slice(j + 1, j + 6) === "Pages") {
+      const proximo = texto[j + 6];
+      if (!proximo || !/[0-9A-Za-z]/.test(proximo)) {
+        const achado = /\/Count\s+(\d+)/.exec(texto.slice(j, j + 20000));
+        if (achado) maior = Math.max(maior, Number(achado[1]));
+      }
+    }
+    i = j + 1;
+  }
+  return maior;
+}
+
+/** A mesma contagem de páginas, sobre o TEXTO inflado de um object stream. */
+function contarPaginasEmTexto(texto) {
+  let i = 0;
+  let n = 0;
+  while ((i = texto.indexOf("/Type", i)) !== -1) {
+    let j = i + 5;
+    while (j < texto.length && (texto[j] === " " || texto[j] === "\n" || texto[j] === "\r" || texto[j] === "\t")) {
+      j++;
+    }
+    if (texto[j] === "/" && texto.slice(j + 1, j + 5) === "Page") {
+      const proximo = texto[j + 5];
+      if (!proximo || !/[0-9A-Za-z]/.test(proximo)) n++;
+    }
+    i = j + 1;
+  }
+  return n;
+}
+
+/**
+ * Nome do arquivo para o título: só o caminho, decodificado. O `.split("/")`
+ * antigo trazia a query junto ("edital.pdf?x=1") e deixava "%20" na vista.
+ */
+function nomeDoArquivo(url) {
+  let nome = "";
+  try {
+    nome = new URL(url).pathname.split("/").pop() || "";
+  } catch {
+    return url;
+  }
+  try {
+    nome = decodeURIComponent(nome);
+  } catch {
+    // "%" solto no nome: fica como veio.
+  }
+  return nome || url;
+}
+
 /** Monta a saída em markdown do read_pdf. */
-export function formatarSaidaPdf({ finalUrl, texto, paginas, contentStreams, truncado, total, maxChars }) {
+export function formatarSaidaPdf({ finalUrl, texto, paginas, truncado, total, exibidos }) {
   const linhas = [];
-  linhas.push(`# PDF: ${finalUrl.split("/").pop() || finalUrl}`);
+  linhas.push(`# PDF: ${nomeDoArquivo(finalUrl)}`);
   linhas.push(`URL: ${finalUrl}`);
   if (paginas) linhas.push(`Paginas: ${paginas}`);
-  linhas.push(`Conteudo: ${total} caracteres` + (truncado ? ` (exibidos ${maxChars})` : ""));
+  linhas.push(`Conteudo: ${total} caracteres` + (truncado ? ` (exibidos ${exibidos})` : ""));
   linhas.push("");
   linhas.push(texto);
   return linhas.join("\n");
@@ -424,8 +705,11 @@ export async function toolReadPdf(args = {}) {
   const payload = await fetchPdfCached(parsed.href, {
     timeoutMs,
     extrair: (p) => {
-      const r = extrairTextoPdf(p.buffer);
-      return { text: r.text, extraido: { ...r, buffer: undefined } };
+      // O texto sai em `text` (campo que o resto do transporte conhece) e o
+      // resto vai em `extraido` SEM uma segunda cópia dele: guardar o mesmo
+      // texto nos dois campos dobrava a memória da entrada em cache.
+      const { text, ...info } = extrairTextoPdf(p.buffer);
+      return { text, extraido: info };
     },
   });
 
@@ -442,7 +726,7 @@ export async function toolReadPdf(args = {}) {
   if (!info.temTexto) {
     if (info.criptografado) {
       return (
-        `# PDF: ${payload.finalUrl.split("/").pop() || payload.finalUrl}\nURL: ${payload.finalUrl}\n` +
+        `# PDF: ${nomeDoArquivo(payload.finalUrl)}\nURL: ${payload.finalUrl}\n` +
         (info.paginas ? `Paginas: ${info.paginas}\n` : "") +
         `Conteudo: 0 caracteres\n\n` +
         `Este PDF esta protegido por senha (traz /Encrypt): o texto nao pode ser lido ` +
@@ -450,7 +734,7 @@ export async function toolReadPdf(args = {}) {
       );
     }
     return (
-      `# PDF: ${payload.finalUrl.split("/").pop() || payload.finalUrl}\nURL: ${payload.finalUrl}\n` +
+      `# PDF: ${nomeDoArquivo(payload.finalUrl)}\nURL: ${payload.finalUrl}\n` +
       (info.paginas ? `Paginas: ${info.paginas}\n` : "") +
       `Conteudo: 0 caracteres\n\n` +
       `Nenhum texto extraivel encontrado. Isso costuma significar PDF ESCANEADO ` +
@@ -459,14 +743,13 @@ export async function toolReadPdf(args = {}) {
     );
   }
 
-  const { text, truncated } = truncate(texto, maxChars);
+  const { text, truncated, shown } = truncate(texto, maxChars);
   return formatarSaidaPdf({
     finalUrl: payload.finalUrl,
     texto: text,
     paginas: info.paginas,
-    contentStreams: info.contentStreams,
     truncado: truncated,
     total: texto.length,
-    maxChars,
+    exibidos: shown,
   });
 }

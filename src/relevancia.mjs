@@ -264,9 +264,25 @@ export function pontuarBlocos(blocos, termos) {
   return pontuados.sort((a, b) => b.nota - a.nota || a.indice - b.indice);
 }
 
+function cercaAberta(texto, fim) {
+  let aberta = false;
+  for (const linha of texto.slice(0, fim).split("\n")) {
+    if (linha.trimStart().startsWith("```")) aberta = !aberta;
+  }
+  return aberta;
+}
+
 export function recortarTrecho(texto, limite = MAX_TRECHO_CHARS) {
   if (texto.length <= limite) return texto;
   const corte = texto.lastIndexOf("\n", limite);
-  const fim = corte >= limite * 0.6 ? corte : limite;
-  return texto.slice(0, fim).trimEnd() + "\n[... trecho cortado ...]";
+  let fim = corte >= limite * 0.6 ? corte : limite;
+  // Não corta no meio de um par de substituição (emoji): meio par vira
+  // caractere quebrado na resposta.
+  const ultimo = texto.charCodeAt(fim - 1);
+  if (ultimo >= 0xd800 && ultimo <= 0xdbff) fim--;
+  const corpo = texto.slice(0, fim).trimEnd();
+  // Bloco de código cortado ao meio deixaria a cerca aberta e engoliria o
+  // resto da resposta em quem renderiza markdown; fecha depois do aviso.
+  const fecho = cercaAberta(texto, fim) ? "\n```" : "";
+  return corpo + "\n[... trecho cortado ...]" + fecho;
 }

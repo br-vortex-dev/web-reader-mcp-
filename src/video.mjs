@@ -111,7 +111,7 @@ export function analiseYouTube(payload) {
 
 /** Embed de vídeo de uma página comum (memoizado por payload). */
 export function embedDePagina(payload) {
-  return comMemoDeAnalise(payload, "embed", () => procurarEmbedDeVideo(payload.text));
+  return comMemoDeAnalise(payload, "embed", () => procurarEmbedDeVideo(payload.text, payload.finalUrl));
 }
 
 /** Metadados de uma página comum (memoizados por payload). */
@@ -204,7 +204,15 @@ export function vimeoDe(url) {
   }
   const host = u.hostname.toLowerCase().replace(/^www\./, "");
   if (host === "vimeo.com") {
-    const m = u.pathname.match(/^\/(\d+)(?:\/([\w-]+))?/);
+    const m =
+      u.pathname.match(/^\/(\d+)(?:\/([\w-]+))?/) ||
+      // Canais, grupos, álbuns e on-demand têm o ID no meio do caminho:
+      // vimeo.com/channels/staffpicks/76979871, /album/1/video/2, etc. O
+      // padrão é fechado de propósito para um slug numérico de blog não
+      // virar "vídeo".
+      u.pathname.match(
+        /^\/(?:channels\/[^/]+\/|groups\/[^/]+\/videos\/|ondemand\/[^/]+\/|album\/\d+\/video\/)(\d{3,})(?:\/([\w-]+))?/
+      );
     if (!m) return null;
     return { id: m[1], hash: m[2] || u.searchParams.get("h") || null };
   }
@@ -238,10 +246,19 @@ export function detectarVideo(url) {
  * Procura um iframe de YouTube/Vimeo embutido no HTML — o caso clássico de
  * blog/notícia com vídeo incorporado. Devolve { tipo, id, hash } ou null.
  */
-export function procurarEmbedDeVideo(html) {
+export function procurarEmbedDeVideo(html, baseUrl = null) {
   for (const tag of varrerTags(html, "iframe")) {
-    const src = valorDoAtributo(tag, "src");
-    if (!src) continue;
+    const bruto = valorDoAtributo(tag, "src");
+    if (!bruto) continue;
+    // Blogs antigos usam src relativo ("/embed/x") ou protocolo-relativo
+    // ("//www.youtube.com/embed/x"). Sem resolver contra a página, o
+    // reconhecimento falhava e o vídeo embutido passava batido.
+    let src = bruto;
+    try {
+      src = baseUrl ? new URL(bruto, baseUrl).href : new URL(bruto, "https://local").href;
+    } catch {
+      continue;
+    }
     const idYt = youtubeIdDe(src);
     if (idYt) return { tipo: "youtube", id: idYt };
     const v = vimeoDe(src);
@@ -251,18 +268,40 @@ export function procurarEmbedDeVideo(html) {
 }
 
 /**
+ * Posição do ">" que FECHA a tag, ignorando os que estão dentro de um valor
+ * de atributo (title="a > b"). O indexOf puro cortava a tag no meio e o src
+ * que vinha depois do título se perdia.
+ */
+function fimDaTagDeAbertura(html, inicio) {
+  let aspas = null;
+  for (let i = inicio; i < html.length; i++) {
+    const c = html[i];
+    if (aspas) {
+      if (c === aspas) aspas = null;
+      continue;
+    }
+    if (c === '"' || c === "'") aspas = c;
+    else if (c === ">") return i;
+  }
+  return -1;
+}
+
+/**
  * Varre as tags de abertura <nome ...> em uma passada linear.
  *
  * Substitui a família `/<tag\b[^>]*>/` usada aqui: num documento com muitas
  * tags não fechadas, cada `[^>]*` relê o resto do HTML até o fim — O(n²) num
- * documento que o cliente controla. O indexOf de ">" garante uma varredura só.
+ * documento que o cliente controla. A varredura para no ">" de verdade,
+ * mesmo com ">" dentro de atributo.
  */
 function varrerTags(html, nome) {
   const tags = [];
-  const re = new RegExp(`<${nome}\\b`, "gi");
+  // Depois do nome só pode vir espaço, "/" ou ">": com \b, elementos
+  // personalizados como <video-js> e <tracking> passavam por <video>/<track>.
+  const re = new RegExp(`<${nome}(?=[\\s/>])`, "gi");
   let m;
   while ((m = re.exec(html)) !== null) {
-    const fim = html.indexOf(">", m.index + m[0].length);
+    const fim = fimDaTagDeAbertura(html, m.index + m[0].length);
     if (fim === -1) break;
     tags.push(html.slice(m.index, fim + 1));
     re.lastIndex = fim + 1;
@@ -396,8 +435,9 @@ export function metadadosYouTube(player) {
     tags: Array.isArray(detalhes.keywords) ? detalhes.keywords.slice(0, 10) : [],
     capa,
     isLive: Boolean(detalhes.isLiveContent),
-    playability: (player && player.playabilityStatus && player.playabilityStatus.status) || "",
-    tracks: faixas.map((t) => ({
+    // Faixa sem URL não é baixável: listá-la só fazia a escolha de idioma
+    // apontar para uma legenda que nunca viria.
+    tracks: faixas.filter((t) => t.baseUrl).map((t) => ({
       lang: t.languageCode || "",
       kind: t.kind || "manual",
       nome:
@@ -412,12 +452,14 @@ export function metadadosYouTube(player) {
 /** Metadados do config público do player do Vimeo (estrutura validada). */
 export function metadadosVimeo(config) {
   const video = (config && config.video) || {};
-  const tracks = ((config && config.request && config.request.text_tracks) || []).map((t) => ({
-    lang: t.lang || "",
-    kind: t.kind === "captions" ? "captions" : t.kind || "subtitles",
-    nome: t.label || t.lang || "",
-    url: t.url || "",
-  }));
+  const tracks = ((config && config.request && config.request.text_tracks) || [])
+    .filter((t) => t.url)
+    .map((t) => ({
+      lang: t.lang || "",
+      kind: t.kind === "captions" ? "captions" : t.kind || "subtitles",
+      nome: t.label || t.lang || "",
+      url: t.url,
+    }));
   return {
     titulo: video.title || "",
     canal: (video.owner && video.owner.name) || "",
@@ -443,7 +485,13 @@ const memoRegexAtributo = new Map();
 function regexAtributo(nome) {
   let re = memoRegexAtributo.get(nome);
   if (!re) {
-    re = new RegExp(`${nome}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, "i");
+    // O nome do atributo tem de começar depois de espaço/aspas/barra: sem
+    // isso, procurar "src" encontrava o "src" de dentro de data-src (e
+    // "poster" achava data-poster), devolvendo a URL errada.
+    re = new RegExp(
+      `(?:^|[\\s"'/])${nome}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`,
+      "i"
+    );
     memoRegexAtributo.set(nome, re);
   }
   return re;
@@ -469,7 +517,7 @@ export function extrairVideoObjects(html) {
   const reFecho = /<\/script\s*>/gi;
   let m;
   while ((m = reScript.exec(html)) !== null) {
-    const fimTag = html.indexOf(">", m.index + m[0].length);
+    const fimTag = fimDaTagDeAbertura(html, m.index + m[0].length);
     if (fimTag === -1) break;
     const tag = html.slice(m.index, fimTag + 1);
     reScript.lastIndex = fimTag + 1;
@@ -497,7 +545,11 @@ function coletarVideoObjects(no, saida, prof = 0) {
     return;
   }
   const tipo = no["@type"];
-  if (tipo === "VideoObject" || (Array.isArray(tipo) && tipo.includes("VideoObject"))) {
+  // Vários sites publicam o tipo como URL completa ("https://schema.org/
+  // VideoObject"); olhar só o nome curto perdia o vídeo anunciado no JSON-LD.
+  const ehVideoObject = (t) =>
+    typeof t === "string" && (t === "VideoObject" || /\/VideoObject$/.test(t));
+  if (ehVideoObject(tipo) || (Array.isArray(tipo) && tipo.some(ehVideoObject))) {
     saida.push(no);
   }
   for (const valor of Object.values(no)) {
@@ -509,8 +561,9 @@ function coletarVideoObjects(no, saida, prof = 0) {
 export function segundosDeDuracao(texto) {
   const s = String(texto || "").trim();
   if (/^\d+$/.test(s)) return Number(s);
-  const m = s.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i);
-  if (m) return (Number(m[1]) || 0) * 3600 + (Number(m[2]) || 0) * 60 + (Number(m[3]) || 0);
+  // ISO 8601 aceita fração de segundo ("PT4M13.5S"); arredonda no fim.
+  const m = s.match(/^PT(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?$/i);
+  if (m) return Math.round((Number(m[1]) || 0) * 3600 + (Number(m[2]) || 0) * 60 + (Number(m[3]) || 0));
   return 0;
 }
 
@@ -539,6 +592,28 @@ export function extrairTracksDeHtml(html, baseUrl) {
   return tracks;
 }
 
+/**
+ * Um campo do JSON-LD só vira texto quando É texto. Objetos como
+ * {"@id": "..."} viravam a string "[object Object]" na saída.
+ */
+function textoDe(valor) {
+  return typeof valor === "string" ? valor : "";
+}
+
+/** Nome de autor/editora: aceita string, objeto com name ou lista deles. */
+function nomeDeAutor(valor, prof = 0) {
+  if (!valor || prof > 3) return "";
+  if (typeof valor === "string") return valor;
+  if (Array.isArray(valor)) {
+    return valor
+      .map((v) => nomeDeAutor(v, prof + 1))
+      .filter(Boolean)
+      .join(", ");
+  }
+  if (typeof valor === "object") return textoDe(valor.name);
+  return "";
+}
+
 /** Metadados de uma página que talvez seja de vídeo. */
 export function metadadosPagina(html, baseUrl) {
   const jsonLd = extrairVideoObjects(html);
@@ -549,17 +624,12 @@ export function metadadosPagina(html, baseUrl) {
   const meta = (chave) => metas.get(chave) || "";
   const attrVideo = (nome) => (mVideo ? valorDoAtributo(mVideo, nome) : "");
 
-  const autorJsonLd =
-    (vo.author && (vo.author.name || vo.author)) ||
-    (vo.publisher && (vo.publisher.name || vo.publisher)) ||
-    "";
-
   return {
-    titulo: meta("og:title") || meta("twitter:title") || String(vo.name || ""),
-    descricao: meta("og:description") || meta("twitter:description") || String(vo.description || ""),
+    titulo: meta("og:title") || meta("twitter:title") || textoDe(vo.name),
+    descricao: meta("og:description") || meta("twitter:description") || textoDe(vo.description),
     site: meta("og:site_name"),
-    canal: String(autorJsonLd || ""),
-    publicado: String(vo.uploadDate || "").slice(0, 10) || meta("article:published_time").slice(0, 10),
+    canal: nomeDeAutor(vo.author) || nomeDeAutor(vo.publisher),
+    publicado: textoDe(vo.uploadDate).slice(0, 10) || meta("article:published_time").slice(0, 10),
     duracaoSeg:
       segundosDeDuracao(meta("video:duration")) ||
       segundosDeDuracao(meta("og:video:duration")) ||
@@ -567,8 +637,9 @@ export function metadadosPagina(html, baseUrl) {
     capa:
       meta("og:image") ||
       meta("twitter:image") ||
-      String(vo.thumbnailUrl || "") ||
+      textoDe(vo.thumbnailUrl) ||
       attrVideo("poster"),
+    embedUrl: textoDe(vo.embedUrl),
     tracks: tracksHtml,
     temVideo: Boolean(
       mVideo ||
@@ -769,8 +840,13 @@ export function escolherTrack(tracks, preferencias = []) {
     preferencias.forEach((p, i) => {
       const pl = String(p).toLowerCase();
       const pBase = pl.split("-")[0];
+      // A POSIÇÃO na lista de preferências manda mais que o tipo de
+      // correspondência. Antes, pt automática (preferência 2) somava 500 e en
+      // manual (preferência 3) somava 800 + 20 — o vídeo em português saía com
+      // a legenda em inglês. Manual x automática continua valendo como
+      // desempate (+20), nunca como troca de idioma.
       if (lang === pl) score = Math.max(score, 1000 - i * 100);
-      else if (pBase && baseLang === pBase) score = Math.max(score, 500 - i * 50);
+      else if (pBase && baseLang === pBase) score = Math.max(score, 900 - i * 100);
     });
     if (t.kind !== "asr" && t.kind !== "automatica") score += 20;
     return score;
@@ -802,6 +878,22 @@ function comFormato(url, fmt) {
 }
 
 /**
+ * A resposta é uma PÁGINA, não uma legenda? Acontece quando o link da legenda
+ * expira ou cai num login: o servidor devolve 200 com HTML. Sem esta checagem,
+ * o texto da página (menu, aviso) virava "transcrição" do vídeo.
+ *
+ * A cara do CORPO vence o cabeçalho: CDN barato serve .vtt com text/html, e
+ * recusar por causa do header perderia uma legenda de verdade.
+ */
+function parecePaginaHtml(contentType, texto) {
+  const corpo = String(texto || "");
+  if (/^\s*WEBVTT/mi.test(corpo)) return false;
+  if (corpo.slice(0, 4000).includes("-->")) return false;
+  if (/html/i.test(String(contentType || ""))) return true;
+  return /^\s*(?:<!doctype\s+html|<html[\s>])/i.test(corpo.slice(0, 300));
+}
+
+/**
  * Baixa uma legenda e converte. Devolve { blocos, caracteres, lang } em caso
  * de sucesso ou { indisponivel: motivo } — nunca lança: a ferramenta de vídeo
  * devolve metadados mesmo quando a transcrição não vem.
@@ -817,8 +909,16 @@ async function baixarTranscricao(track, { timeoutMs, forcarFormato = null } = {}
           "a plataforma respondeu com corpo vazio (legenda não servida para acesso anônimo)",
       };
     }
-    const fmt = forcarFormato === "json3" ? "json3" : /json/i.test(payload.contentType || "") ? "json3" : null;
-    const convertido = legendaConvertida(payload, fmt);
+    if (parecePaginaHtml(payload.contentType, payload.text)) {
+      return {
+        indisponivel:
+          "a plataforma devolveu uma página HTML no lugar da legenda (link expirado ou login)",
+      };
+    }
+    // O formato sai da CARA do corpo (WEBVTT, "-->" ou "{"), não do
+    // content-type: servidor que rotula vtt como json (ou o contrário) não
+    // pode custar a transcrição.
+    const convertido = legendaConvertida(payload, null);
     if (!convertido.blocos.length) {
       return { indisponivel: "a legenda veio, mas sem falas legíveis" };
     }
@@ -838,6 +938,13 @@ async function baixarTranscricao(track, { timeoutMs, forcarFormato = null } = {}
  * ===================================================================== */
 
 const MAX_CHARS_DESCRICAO = 600;
+
+/** Campos de cabeçalho ocupam UMA linha: quebra de linha vinda do HTML sai. */
+function umaLinha(texto) {
+  return String(texto || "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
 function encurtarDescricao(texto) {
   const limpo = String(texto || "")
@@ -860,6 +967,7 @@ export function montarSaidaVideo({
   publicado,
   views,
   capa,
+  isLive,
   descricao,
   aviso,
   tags,
@@ -869,24 +977,30 @@ export function montarSaidaVideo({
   maxChars,
 }) {
   const linhas = [];
-  linhas.push(`# ${titulo || "(sem título)"}`);
+  linhas.push(`# ${umaLinha(titulo) || "(sem título)"}`);
   linhas.push(`URL: ${urlFinal}`);
-  linhas.push(`Plataforma: ${plataforma}`);
-  if (canal) linhas.push(`Canal: ${canal}`);
+  linhas.push(`Plataforma: ${umaLinha(plataforma)}`);
+  if (canal) linhas.push(`Canal: ${umaLinha(canal)}`);
   if (duracaoSeg) linhas.push(`Duracao: ${formatarTempo(duracaoSeg)}`);
   if (publicado) linhas.push(`Publicado: ${publicado}`);
   if (views) linhas.push(`Visualizacoes: ${formatarNumero(views)}`);
   if (capa) linhas.push(`Capa: ${capa}`);
+  if (isLive) linhas.push("Ao vivo: sim (a transcricao pode nao existir)");
   if (Array.isArray(tags) && tags.length) linhas.push(`Tags: ${tags.join(", ")}`);
   const descricaoCurta = encurtarDescricao(descricao);
   if (descricaoCurta) linhas.push(`Descricao: ${descricaoCurta}`);
   if (aviso) linhas.push(`Aviso: ${aviso}`);
   if (Array.isArray(tracks) && tracks.length) {
-    const listadas = tracks
-      .slice(0, 12)
-      .map((t) => `${t.lang}${t.kind === "asr" || t.kind === "automatica" ? " (automatica)" : " (manual)"}`)
+    const visiveis = tracks.slice(0, 12);
+    const listadas = visiveis
+      // Faixa sem srclang (comum em <track> genérico) mostra o rótulo; antes
+      // saía o separador solto: "Legendas na plataforma:  (manual)".
+      .map((t) => `${t.lang || t.nome || "?"}${t.kind === "asr" || t.kind === "automatica" ? " (automatica)" : " (manual)"}`)
       .join(", ");
-    linhas.push(`Legendas na plataforma: ${listadas}`);
+    // A lista é cortada em 12: dizer quantas ficaram de fora é mais honesto
+    // do que esconder que o vídeo tem mais faixas.
+    const restantes = tracks.length - visiveis.length;
+    linhas.push(`Legendas na plataforma: ${listadas}${restantes > 0 ? ` (+${restantes} nao listadas)` : ""}`);
   }
   if (Array.isArray(capitulos) && capitulos.length) {
     linhas.push(`Capitulos: ${capitulos.length}`);
@@ -1000,13 +1114,18 @@ async function lerYouTube(id, { timeoutMs, maxChars, lang }) {
       );
     }
     const status = player && player.playabilityStatus ? player.playabilityStatus.status : "";
+    // O status sozinho ("ERROR") não diz nada a quem lê; o reason do YouTube
+    // ("Video unavailable", "Private video") diz. Cabe numa linha só.
+    const motivoPlay = umaLinha(
+      player && player.playabilityStatus ? player.playabilityStatus.reason : ""
+    ).slice(0, 200);
     return montarSaidaVideo({
       urlFinal: finalUrl,
       plataforma: "YouTube",
       titulo: "(vídeo não acessível)",
       transcricao: {
         indisponivel: status
-          ? `o YouTube não liberou este vídeo para acesso anônimo (status: ${status})`
+          ? `o YouTube não liberou este vídeo para acesso anônimo (status: ${status}${motivoPlay ? ` — ${motivoPlay}` : ""})`
           : "o YouTube não entregou os dados do vídeo nesta leitura (consentimento, idade ou bloqueio temporário)",
       },
       maxChars,
@@ -1030,6 +1149,7 @@ async function lerYouTube(id, { timeoutMs, maxChars, lang }) {
     publicado: meta.publicado,
     views: meta.views,
     capa: meta.capa,
+    isLive: meta.isLive,
     descricao: meta.descricao,
     tags: meta.tags,
     tracks: meta.tracks,
@@ -1047,8 +1167,12 @@ async function lerVimeo(id, hash, { timeoutMs, maxChars, lang }) {
     const { text } = await fetchTextCached(urlConfig, { timeoutMs });
     const config = JSON.parse(text);
     const meta = metadadosVimeo(config);
+    // Config que devolve JSON mas sem o vídeo (bloqueio parcial, id errado)
+    // não tem o que mostrar: cai no fallback da página em vez de sair uma
+    // ficha vazia com "(sem título)".
+    if (!meta.titulo) throw new Error("o config do player veio sem título");
     const track = escolherTrack(meta.tracks, preferencias);
-    let transcricao = track
+    const transcricao = track
       ? await baixarTranscricao(track, { timeoutMs })
       : { indisponivel: "este vídeo não lista legendas no player" };
     if (transcricao && transcricao.blocos && track) transcricao.lang = track.lang;
@@ -1066,22 +1190,30 @@ async function lerVimeo(id, hash, { timeoutMs, maxChars, lang }) {
       maxChars,
     });
   } catch (err) {
-    // Fallback: página pública (og tags) — sem transcrição, mas com metadados.
+    // Fallback: página pública (og tags). Se a página publica a legenda como
+    // <track>, ela ainda pode ser baixada — antes o fallback desistia da
+    // transcrição mesmo com a faixa ali, à mão.
     try {
       const payload = await fetchTextCached(`https://vimeo.com/${id}`, { timeoutMs });
       const meta = metaDePagina(payload);
+      const track = escolherTrack(meta.tracks, preferencias);
+      const transcricao = track
+        ? await baixarTranscricao(track, { timeoutMs })
+        : {
+            indisponivel: `o config do player não respondeu (${motivoCurtoDeErro(err)}); a página não publica legenda acessível`,
+          };
+      if (transcricao && transcricao.blocos && track) transcricao.lang = track.lang;
       return montarSaidaVideo({
         urlFinal: payload.finalUrl,
         plataforma: "Vimeo",
         titulo: meta.titulo,
         canal: meta.canal,
         duracaoSeg: meta.duracaoSeg,
+        publicado: meta.publicado,
         capa: meta.capa,
         descricao: meta.descricao,
         tracks: meta.tracks,
-        transcricao: {
-          indisponivel: `o config do player não respondeu (${err.message}); sem acesso às faixas de legenda`,
-        },
+        transcricao,
         maxChars,
       });
     } catch {
@@ -1093,7 +1225,6 @@ async function lerVimeo(id, hash, { timeoutMs, maxChars, lang }) {
 async function lerLegendaDireta(url, { timeoutMs, maxChars }) {
   const payload = await fetchTextCached(url, { timeoutMs });
   const { finalUrl } = payload;
-  const transcricao = legendaConvertida(payload, /json/i.test(payload.contentType || "") ? "json3" : null);
   const nome = (() => {
     try {
       return new URL(finalUrl).pathname.split("/").pop() || "legenda";
@@ -1101,6 +1232,20 @@ async function lerLegendaDireta(url, { timeoutMs, maxChars }) {
       return "legenda";
     }
   })();
+  // Link expirado costuma cair num login ou numa página de erro com 200: o
+  // texto dessa página virava "transcrição" do vídeo sem ninguém perceber.
+  if (parecePaginaHtml(payload.contentType, payload.text)) {
+    return montarSaidaVideo({
+      urlFinal: finalUrl,
+      plataforma: "Arquivo de legenda",
+      titulo: `Legenda: ${nome}`,
+      transcricao: {
+        indisponivel: "a URL devolveu uma página HTML, não uma legenda (login, erro ou bloqueio)",
+      },
+      maxChars,
+    });
+  }
+  const transcricao = legendaConvertida(payload, null);
   if (!transcricao.blocos.length) {
     return montarSaidaVideo({
       urlFinal: finalUrl,
@@ -1114,30 +1259,64 @@ async function lerLegendaDireta(url, { timeoutMs, maxChars }) {
     urlFinal: finalUrl,
     plataforma: "Arquivo de legenda",
     titulo: `Legenda: ${nome}`,
-    tracks: [{ lang: "", kind: "manual", nome, url: finalUrl }],
     transcricao: { ...transcricao, lang: "" },
     maxChars,
   });
 }
 
+/** Segue um vídeo conhecido (YouTube/Vimeo); null para qualquer outro alvo. */
+async function seguirVideoConhecido(alvo, contexto) {
+  if (!alvo) return null;
+  if (alvo.tipo === "youtube") return lerYouTube(alvo.id, contexto);
+  if (alvo.tipo === "vimeo") return lerVimeo(alvo.id, alvo.hash, contexto);
+  return null;
+}
+
 async function lerPaginaGenerica(url, { timeoutMs, maxChars, lang }) {
   const payload = await fetchTextCached(url, { timeoutMs });
   const { finalUrl } = payload;
+  const contexto = { timeoutMs, maxChars, lang };
+  let avisoEmbed = null;
 
   // Página que incorpora um vídeo conhecido (blog com embed): segue o vídeo.
+  // Se a leitura do embutido falhar, os dados da própria página ainda valem —
+  // antes a chamada inteira virava erro e perdia até o título.
   const embed = embedDePagina(payload);
-  if (embed && embed.tipo === "youtube") return lerYouTube(embed.id, { timeoutMs, maxChars, lang });
-  if (embed && embed.tipo === "vimeo") return lerVimeo(embed.id, embed.hash, { timeoutMs, maxChars, lang });
+  if (embed) {
+    try {
+      const saida = await seguirVideoConhecido(embed, contexto);
+      if (saida) return saida;
+    } catch (err) {
+      avisoEmbed = `o vídeo embutido não abriu (${motivoCurtoDeErro(err)}); seguem os dados da página`;
+    }
+  }
 
   const meta = metaDePagina(payload);
+
+  // Blog sem iframe que declara o vídeo só no JSON-LD (embedUrl): mesmo
+  // caminho do embed, para a transcrição não ficar de fora.
+  if (!embed && meta.embedUrl) {
+    const alvo = detectarVideo(meta.embedUrl);
+    if (alvo.tipo === "youtube" || alvo.tipo === "vimeo") {
+      try {
+        const saida = await seguirVideoConhecido(alvo, contexto);
+        if (saida) return saida;
+      } catch (err) {
+        avisoEmbed = `o vídeo apontado pelo JSON-LD não abriu (${motivoCurtoDeErro(err)}); seguem os dados da página`;
+      }
+    }
+  }
+
   if (!meta.temVideo) {
-    return [
+    const linhas = [
       "# (sem vídeo identificado)",
       `URL: ${finalUrl}`,
       "",
       "Não identifiquei um vídeo nesta página (sem og:video, JSON-LD VideoObject ou <video>).",
       "Use read_page para ler o conteúdo da página, ou passe a URL direta do vídeo.",
-    ].join("\n");
+    ];
+    if (avisoEmbed) linhas.push("", `Observacao: ${avisoEmbed}`);
+    return linhas.join("\n");
   }
 
   const track = escolherTrack(meta.tracks, preferenciasDeIdioma(lang));
@@ -1155,6 +1334,7 @@ async function lerPaginaGenerica(url, { timeoutMs, maxChars, lang }) {
     publicado: meta.publicado,
     capa: meta.capa,
     descricao: meta.descricao,
+    aviso: avisoEmbed || undefined,
     tracks: meta.tracks,
     transcricao,
     maxChars,

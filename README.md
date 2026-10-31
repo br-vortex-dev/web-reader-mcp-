@@ -29,9 +29,11 @@ sai. O produto mora em `src/`, em vinte e cinco módulos com uma responsabilidad
 | `json-ld.mjs` | Leitor de JSON-LD compartilhado: achata `@graph`/arrays e resolve texto de `name`/`@value`/`headline`. É a fonte do cartão da página e das perguntas de FAQ. |
 | `tabelas.mjs` | `read_tables`: a mesma `<table>` do `read_page`, mas em JSON alinhado (colunas + linhas), com teto por célula, por linha e por chamada. `colspan`/`rowspan` não são expandidos — está declarado. |
 | `faq.mjs` | `extract_faq`: pares pergunta/resposta do JSON-LD `FAQPage` e da seção visível com título de FAQ; deduplica pergunta repetida e descarta rodapé que termina em "?". |
-| `archive.mjs` | `read_archived`: lê uma captura do Internet Archive (`web.archive.org/web/<data>id_/<url>`) e devolve o texto com a data da captura. Sem captura é resposta clara, não erro cru. |
-| `documentos.mjs` | `read_document`: DOCX, PPTX e EPUB lidos com `node:zlib` (ZIP montado à mão, sem dependência). Limites de entrada/saída contra zip bomb; PDF e Office antigo são recusados com a ferramenta certa. |
+| `archive.mjs` | `read_archived`: lê uma captura do Internet Archive (`web.archive.org/web/<data>id_/<url>`) e devolve o texto com a data da captura. Sem captura (404, URL excluída) é resposta clara, não erro cru; 429 do arquivo vira mensagem que diz o que fazer. |
+| `documentos.mjs` | `read_document`: DOCX, PPTX e EPUB lidos com `node:zlib` (ZIP montado à mão, sem dependência). Limites de entrada/saída contra zip bomb; PDF é mandado ao `read_pdf`, Office 97-2003 recebe a dica de converter e página que mora no endereço do arquivo é identificada. Texto guardado com corte que não parte emoji; metadados e URL com teto; capa sem texto não conta e EPUB que passa de 100 capítulos avisa. |
 | `tools.mjs` | O despacho das 19 ferramentas e a lógica de leitura: o pipeline de uma página vive em **um** lugar (`lerPaginaCompleta`), compartilhado por `read_multiple_pages` e `crawl_site`. `read_feed`/`read_json` moram em `feeds.mjs`; `find_on_page` é a busca por termo e `find_relevant` a busca por assunto; `diff_page` compara com a leitura anterior. |
+| `busca-linhas.mjs` | A varredura linha a linha do `find_on_page` (ocorrências por linha, marcação e saturação da contagem), usada pelo processo principal e pelo worker de regex. |
+| `regex-seguro.mjs` | O worker com prazo de 1,5 s que roda a regex do chamador: padrão patológico é interrompido sem travar o servidor. O mesmo arquivo é o ponto de entrada do worker. |
 | `video.mjs` | A leitura de vídeo: detecção de plataforma (YouTube/Vimeo/página/legenda), metadados publicados (playerResponse, config do player, og tags, JSON-LD) e a transcrição das legendas VTT/SRT/json3. **Não baixa mídia e não gera quadros** — só o que a plataforma publica como texto acessível. |
 | `pdf.mjs` | A leitura de PDF (`read_pdf`): baixa os bytes crus, infla os streams FlateDecode com `node:zlib` e interpreta os operadores de texto (`Tj/TJ/TD/Tm`) para reconstruir espaços e quebras. Sem OCR. |
 | `feeds.mjs` | `read_feed` (RSS 2.0/RDF/Atom/JSON Feed) e `read_json` (API pública): parser de XML próprio, com CDATA e entidades tratadas, e formatação de JSON com `path` opcional. |
@@ -118,7 +120,7 @@ A suíte também roda sozinha em cada push e em cada PR (`.github/workflows/ci.y
 Node 18 e 22 — o piso declarado em `engines` e o que corre no Render), depois do
 lint de imports. Não há `npm install`: o CI só precisa do Node.
 
-Roda os arquivos de `tests/` (43 arquivos, 419 testes, ~2 min, sem rede na maioria):
+Roda os arquivos de `tests/` (47 arquivos, 577 testes, ~1 min, sem rede na maioria):
 
 | Arquivo | O que cobre |
 | --- | --- |
@@ -150,16 +152,16 @@ Roda os arquivos de `tests/` (43 arquivos, 419 testes, ~2 min, sem rede na maior
 | `tests/integration.test.mjs` | a web pública de verdade: ler página https, seguir redirect http→https, extrair tabelas |
 | `tests/pdf.test.mjs` | `read_pdf`: extração de texto com espaços/quebras, contagem de páginas, não-PDF avisa sem erro cru, truncamento, cache |
 | `tests/feeds.test.mjs` | `read_feed` (RSS/Atom/JSON Feed, CDATA, página que anuncia feed) e `read_json` (formatação, `path`, JSON inválido) |
-| `tests/find-on-page.test.mjs` | `find_on_page`: literal com caractere de regex, regex de verdade, termo ausente, `maxHits` |
-| `tests/relevancia.test.mjs` | `find_relevant`: acento e plural ("baus" acha "baú"), palavras vazias descartadas, cobertura de termos e seção na nota, seção de apêndice e bloco de "editar" fora do topo, `maxTrechos`, consulta só com palavras vazias, aviso de achado fraco e de cobertura parcial, **mesma consulta repetida devolve a resposta guardada** e `maxTrechos` diferente não reaproveita a anterior |
-| `tests/ferramentas-novas.test.mjs` | as seis ferramentas da 1.11.0: busca multi (duas fontes, URL que falha sem derrubar as outras, dedupe, teto de 8), cartão da página (meta + JSON-LD + canônica, URL não-HTML), tabelas em JSON (cabeçalho `<th>`, cabeçalho mais curto que os dados, `maxLinhas`, corte por `maxChars` sem quebrar o JSON, página sem tabela), FAQ (JSON-LD + seção visível + rodapé que termina em "?", `maxPerguntas`), timestamp inválido do `read_archived` e leitura de DOCX/PPTX/EPUB (ordem de slides/spine, link interno removido, arquivo que não é ZIP) |
-| `tests/snapshot.test.mjs` | `diff_page`: primeira leitura grava, idêntica sem mudança, mudou devolve só a linha, `force`, normalização e LCS |
+| `tests/find-on-page.test.mjs` | `find_on_page`: literal com caractere de regex, regex de verdade, termo ausente, `maxHits`, query só com espaços ou acima de 500, query com quebra de linha sem forjar campo, página vazia com zero linhas, teto `maxChars` e **regex catastrófica interrompida no prazo sem travar o servidor** |
+| `tests/relevancia.test.mjs` | `find_relevant`: acento e plural ("baus" acha "baú"), palavras vazias descartadas, cobertura de termos e seção na nota, seção de apêndice e bloco de "editar" fora do topo, `maxTrechos`, consulta só com palavras vazias ou curtas, aviso de achado fraco e de cobertura parcial, **mesma consulta repetida devolve a resposta guardada**, `maxTrechos` diferente não reaproveita a anterior, teto `maxChars`, consulta com quebra de linha sem forjar campo e recorte que não parte emoji nem deixa cerca de código aberta |
+| `tests/ferramentas-novas.test.mjs` | as seis ferramentas da 1.11.0: busca multi (duas fontes, URL que falha sem derrubar as outras, dedupe, teto de 8), cartão da página (meta + JSON-LD + canônica, URL não-HTML), tabelas em JSON (cabeçalho `<th>`, cabeçalho mais curto que os dados, `maxLinhas`, corte por `maxChars` sem quebrar o JSON, página sem tabela), FAQ (JSON-LD + seção visível + rodapé que termina em "?", título com link, par Q&A na mesma linha, marcação HTML do JSON-LD, `maxPerguntas`, contagem fiel após `maxChars`), `read_archived` (timestamp inválido e ímpar, data parcial legível, carimbo lido só do `/web/` — data no caminho original não confunde —, aviso de página não arquivada que não casa com artigo legítimo) e leitura de DOCX/PPTX/EPUB (ordem de slides/spine, link interno desembrulhado e externo mantido, imagem sem descrição não vira `!(url)`, capítulo que só tem régua não conta, EPUB3 `dcterms:modified` sem `<meta>` fechando cedo, metadado gigante não estoura o cabeçalho, corte de 500 mil sem partir emoji, tabela e quebra de página do DOCX, `</w:t >` não vaza texto de instrução, EPUB de 150 capítulos para em 100 com aviso, página HTML no lugar do arquivo com dica de copiar o link, Office antigo com dica de converter, arquivo que não é ZIP) |
+| `tests/snapshot.test.mjs` | `diff_page`: primeira leitura grava, idêntica sem mudança, mudou devolve só a linha, `force` com marca existente (regrava e não mente) e sem marca (é a primeira mesmo), normalização e LCS |
 | `tests/snapshot-disco.test.mjs` | **persistência das marcas** (`SNAPSHOT_DIR`): sobrevive ao restart, worker que não gravou vê a marca do outro, sem a variável nada muda, disco avariado degrada para memória sem virar erro, ficheiro vencido/corrompido/forjado não vira marca |
 | `tests/cobertura-parcial.test.mjs` | **o que a ferramenta viu quando não viu tudo**: `find_on_page` avisa que a busca parou no teto da conversão (e não avisa na página que leu inteira), `diff_page` converte a página gigante inteira para a marca (a conversão de exibição, que para aos 25 mil, não serve) — duas chamadas seguidas dão PRIMEIRA leitura e SEM MUDANÇA — e `read_page` avisa na casca de JavaScript que deixa migalhas (a grande e a de 5,8 KB), sem avisar na página pequena de verdade nem na que só carrega um script de medição (o falso positivo que só apareceu no ar, no `example.com`) |
 | `tests/http-transport.test.mjs` | caracterização do HTTP: status, headers e corpos de `/health`, 401, 405, 413, 404 e 400; sessão (`Mcp-Session-Id`) e canal SSE (400 sem sessão); **concorrência**: 12 `tools/list` simultâneos sem trocar o id, 16 pedidos na fila de admissão com só 2 vagas, e o cliente que morre no meio do corpo (a vaga volta e o servidor segue atendendo) |
 | `tests/metrics-e-documento.test.mjs` | `/metrics` no formato do Prometheus (HELP/TYPE, histograma fechado, contado de verdade, `METRICS_PUBLIC=0`) e multi/crawl lendo página acima do teto duro de 5 MB |
 | `tests/tools-list.test.mjs` | `tools/list` bate com o snapshot em `tests/snapshot/tools-list.json` (JSON exato) |
-| `tests/polimento.test.mjs` | catálogo com `title`/`annotations`, IPv4 traduzido (`::ffff:0:a.b.c.d`) bloqueado sem ecoar o IP, credenciais recusadas sem ecoar a senha, guarda de regex e contagem de ocorrências do `find_on_page`, marca truncada do `diff_page`, `link` alternate do Atom, título com `>` e PDF com `/Encrypt`, além do HTTP sem token que não sobe |
+| `tests/polimento.test.mjs` | catálogo com `title`/`annotations`, IPv4 traduzido (`::ffff:0:a.b.c.d`) bloqueado sem ecoar o IP, credenciais recusadas sem ecoar a senha, guarda de regex e contagem de ocorrências do `find_on_page`, `diff_page` (marca truncada, URL com teto no cabeçalho, aviso da janela de 64 KB já na primeira leitura e corte que não parte emoji no meio), `link` alternate do Atom, título com `>` e PDF com `/Encrypt`, além do HTTP sem token que não sobe |
 | `tests/golden.test.mjs` | `htmlToMarkdown` bate com os 20 golden files em `tests/golden/` (saída byte a byte) |
 | `tests/helpers.mjs` | infraestrutura compartilhada: servidor de fixture local e cliente MCP para os testes |
 
@@ -381,7 +383,7 @@ arrancar sem autenticação e explica o motivo no log. Para um teste local rápi
 sem token, a saída explícita é `-e MCP_ALLOW_ANONYMOUS=1`.
 
 4. Teste: `curl https://SEU-APP.onrender.com/health` deve voltar algo como  
-   `web-reader-mcp v1.11.1 OK | cache: 0 entradas, 0 bytes / 134217728 bytes (max 512 entradas, ttl 8 min)`.
+   `web-reader-mcp v1.12.0 OK | cache: 0 entradas, 0 bytes / 134217728 bytes (max 512 entradas, ttl 8 min)`.
    A versão vem da constante `SERVER_VERSION` em `src/config.mjs`, e o `/health` também
    informa o uso atual do cache (entradas e bytes) — é assim que dá para observar
    o cache em produção. No fim da linha vêm os contadores das otimizações de rajada:
@@ -1116,7 +1118,11 @@ Se a URL for HTML, as duas explicam e apontam a ferramenta certa — nunca devol
   se ele não tiver **nenhum** acerto, a página é convertida inteira e buscada de
   novo antes de responder "nenhuma ocorrência" — o termo do fim não vira falso
   negativo. Se houver acertos na frente, a resposta sai na hora e **avisa** que
-  o resto não foi coberto.
+  o resto não foi coberto. A resposta tem teto de caracteres (`maxChars`,
+  padrão 8.000) — um acerto numa linha gigante não arrasta a linha inteira.
+  A regex do chamador roda num **worker com prazo de 1,5 s**: um padrão que
+  trava (ex.: `(a|aa)+$`) vira erro claro com dica de simplificação, e o
+  servidor continua atendendo as outras chamadas enquanto isso.
 - **`find_relevant(url, query)`** busca por **assunto**: a IA manda "localização
   dos baús" e recebe os parágrafos/tabelas mais relevantes, ranqueados, com nota
   e seção. Diferente do `find_on_page`, tolera acento e singular/plural ("baus"
@@ -1126,6 +1132,8 @@ Se a URL for HTML, as duas explicam e apontam a ferramenta certa — nunca devol
   termos apareceram ou a melhor nota é fraca. Em página gigante vale a mesma
   regra do `find_on_page`: sem acerto na frente convertida, a página é convertida
   inteira antes do "não achei"; com acerto, avisa que o resto não foi coberto.
+  A resposta tem teto de caracteres (`maxChars`, padrão 8.000) e o recorte de um
+  trecho nunca parte um emoji nem deixa uma cerca de código aberta.
   **Repetição é instantânea**: a resposta de uma consulta fica guardada junto da
   página em cache (mesma `query` + mesmo `maxTrechos`); a página grande também
   passou a caber no cache (até 24 MB), então a segunda consulta não paga o
@@ -1133,11 +1141,16 @@ Se a URL for HTML, as duas explicam e apontam a ferramenta certa — nunca devol
   ~1,7 s, repetição ~14 ms; assunto novo na mesma página ~27 ms.
 - **`diff_page(url)`** relê a URL, compara com a marca da leitura anterior e
   devolve só o que mudou (linhas `+` e `-`). A primeira chamada grava o ponto de
-  comparação; `force: true` regrava sem comparar ("marque como lido"). A marca é
-  um hash + o texto normalizado, com TTL — não páginas inteiras em memória.
-  Em página maior que o teto de exibição, a marca usa o documento **inteiro**
-  (o download já o trouxe, até 24 MB); só um download cortado no teto de bytes
-  impede a marca, porque aí o resto do documento não foi visto.
+  comparação; `force: true` regrava sem comparar ("marque como lido") — e diz
+  **MARCA REGRAVADA** quando já havia ponto, porque afirmar "não havia marca
+  anterior" apagaria o histórico que existia. A marca é um hash + o texto
+  normalizado, com TTL — não páginas inteiras em memória. Em página maior que o
+  teto de exibição, a marca usa o documento **inteiro** (o download já o trouxe,
+  até 24 MB); só um download cortado no teto de bytes impede a marca, porque aí o
+  resto do documento não foi visto. A marca guarda os primeiros **64 KB** do
+  texto: mudança além disso aparece no hash, não na lista de linhas, e a resposta
+  avisa disso já na primeira leitura (sem o aviso, a página grande pareceria estável
+  para sempre no que passa dos 64 KB).
 - **A marca pode ir para disco** (`SNAPSHOT_DIR`). Só em memória, o ponto de
   comparação morre com o processo: um segundo worker do `WEB_CONCURRENCY`, ou
   simplesmente reiniciar o serviço, respondia "PRIMEIRA leitura" a uma página já
@@ -1160,34 +1173,59 @@ leitura inteira quando só precisa de um campo, uma tabela ou uma pergunta.
   páginas, baixadas em paralelo. O ranking é global, mas há um teto por fonte
   (`maxPorFonte`, padrão 2): uma página excepcional não soterra as outras. URL
   repetida (mesma chave canônica) é lida uma vez; URL que falha entra nos
-  avisos e **não** derruba as demais. Teto de 20 trechos por chamada.
+  avisos e **não** derruba as demais. Teto de 20 trechos por chamada e teto de
+  caracteres (`maxChars`, padrão 8.000) para a resposta inteira.
 - **`extract_page_info(url)`** — o cartão da página: título, descrição, autor,
   datas de publicação/modificação, idioma, nome do site, URL canônica e os
   tipos de dados estruturados. É a chamada barata para decidir se vale ler o
   corpo; em URL que não é HTML, diz qual ferramenta usar em vez de falhar.
 - **`read_tables(url)`** — todas as `<table>` da página em JSON
   (`[{indice, colunas, linhas, linhasOmitidas}]`), com teto de 30 tabelas, 200
-  linhas por tabela e 400 caracteres por célula. A primeira linha só vira
-  cabeçalho quando **todas** as células dela vieram de `<th>`.
+  linhas por tabela, 50 colunas por tabela e 400 caracteres por célula. Tabela
+  sem célula preenchida é contada à parte (`Tabelas vazias`) em vez de virar
+  JSON vazio; a que passa de 50 colunas traz `colunasOmitidas`. A primeira
+  linha só vira cabeçalho quando **todas** as células dela vieram de `<th>`.
   `colspan`/`rowspan` não são expandidos: cada célula ocupa uma posição, como
   no markdown. O corte por `maxChars` remove linhas inteiras em busca binária:
   nunca devolve JSON quebrado nem reserializa o documento a cada linha.
 - **`extract_faq(url)`** — pares pergunta/resposta de duas fontes: JSON-LD
   `FAQPage` (precisa) e a seção visível com título de FAQ (cobre site sem dados
-  estruturados). Pergunta repetida nas duas fontes entra uma vez. É heurística:
-  parágrafo com link ou cauda longa não vira pergunta, porque no fim da página
-  mora o rodapé.
+  estruturados). Pergunta repetida nas duas fontes entra uma vez. O título da
+  seção pode ser "FAQ", "Perguntas", "Dúvidas" ou "Questions"; a pergunta pode
+  ser um subtítulo (inclusive link-âncora), um parágrafo terminado em "?" ou um
+  rótulo `Q:`/`P1:`, e o par "Q: ... A: ..." na mesma linha é separado. O
+  rótulo `A:` não entra na resposta, e a marcação HTML que vem no JSON-LD é
+  removida. Pergunta sem resposta não entra. É heurística: parágrafo com link
+  ou cauda longa não vira pergunta, porque no fim da página mora o rodapé.
 - **`read_archived(url, timestamp?)`** — lê a captura do Internet Archive, por
-  padrão a mais recente (`timestamp` aceita `AAAAMMDD` ou `AAAAMMDDhhmmss`). O
-  pedido usa `id_` para receber o documento cru, sem a barra do arquivo. Sem
-  captura, a resposta diz isso e aponta o `read_page`; o archive.org pode
-  responder 429 sob carga, e aí o erro é dele, não da página.
+  padrão a mais recente (`timestamp` aceita de 4 a 14 dígitos, sempre em pares:
+  `AAAA`, `AAAAMM`, `AAAAMMDD` até `AAAAMMDDhhmmss`). O pedido usa `id_` para
+  receber o documento cru, sem a barra do arquivo. Como o arquivo responde
+  devagar, esta ferramenta tem prazo padrão de 20 s (o `read_document`, que
+  baixa o arquivo inteiro, também usa 20 s; as demais, 8 s). Sem
+  captura, a resposta diz que pode não haver captura naquela data ou o site
+  pode não permitir arquivamento, e aponta o `read_page`; URL excluída do
+  arquivo (403/410) cai na mesma resposta. O archive.org pode limitar leituras
+  seguidas (429): aí a resposta diz que o limite é dele e pede nova tentativa
+  em instantes ou o `read_page`, em vez de devolver o erro HTTP cru.
 - **`read_document(url)`** — DOCX, PPTX e EPUB lidos com `node:zlib`: o ZIP é
   aberto à mão (índice central, entrada por entrada) com tetos de 16 MB por
-  entrada e 40 MB no total contra zip bomb. DOCX devolve parágrafos e células;
-  PPTX segue a ordem das relações da apresentação (não a numeração dos
-  arquivos); EPUB segue o spine do OPF. PDF continua no `read_pdf`; Office
-  97-2003 é recusado com a mensagem certa. Não há OCR nem leitura de imagens.
+  entrada e 40 MB no total contra zip bomb. DOCX devolve parágrafos e células
+  (quebra de página e de linha viram linha nova); PPTX segue a ordem das
+  relações da apresentação (não a numeração dos arquivos); EPUB segue o spine
+  do OPF, mantém link externo no texto e desembrulha o interno, e data do
+  EPUB 3 (`dcterms:modified` dentro de `<meta>`) quando não há `dc:date`.
+  EPUB com mais de 100 capítulos lê os 100 primeiros e avisa quantos ficaram
+  de fora. Capítulo que só tem imagem ou régua não entra na contagem, e a
+  imagem sem descrição some do texto em vez de virar link quebrado. Título,
+  autor e data vêm com teto de tamanho (arquivo com metadado gigante não
+  infla o cabeçalho), e o texto guardado corta em 500 mil caracteres sem
+  partir emoji. PDF é mandado ao `read_pdf`; Office 97-2003 recebe a dica de
+  salvar como DOCX/PPTX; e URL que devolve uma página em vez do arquivo (link
+  de download do Standard Ebooks, por exemplo) é recusada dizendo para copiar
+  o endereço do próprio arquivo. Como o download pode ser lento, o prazo
+  padrão aqui é 20 s (as demais ferramentas, 8 s). Não há OCR nem leitura de
+  imagens.
 
 ## Sessão e SSE (a spec do transporte HTTP)
 

@@ -73,12 +73,22 @@ test("a marca avanca: o diff seguinte mede a partir do novo conteudo", async () 
   assert.doesNotMatch(r.text, /Paragrafo que nunca muda/);
 });
 
-test("force regrava a marca sem comparar", async () => {
+test("force com marca existente regrava e nao diz que e a primeira leitura", async () => {
   const url = `${fixture.url}/diff/muda`;
   await mcp.call("diff_page", { url });
   const r = await mcp.call("diff_page", { url, force: true });
   assert.equal(r.isError, false);
-  assert.match(r.text, /PRIMEIRA leitura/);
+  assert.match(r.text, /Estado: MARCA REGRAVADA \(force\)/);
+  // Havia marca: afirmar o contrario faria a pessoa achar que o historico
+  // comecou agora, quando na verdade apagou um ponto que existia.
+  assert.doesNotMatch(r.text, /PRIMEIRA leitura|Nao havia marca anterior/);
+  assert.match(r.text, /substituida por esta, sem comparar/);
+});
+
+test("force sem marca anterior e de fato a primeira leitura", async () => {
+  const r = await mcp.call("diff_page", { url: `${fixture.url}/diff/limpa`, force: true });
+  assert.equal(r.isError, false);
+  assert.match(r.text, /Estado: PRIMEIRA leitura/);
 });
 
 test("normalizacao: espaco no fim, linha vazia sobrando e quebra final nao contam", () => {

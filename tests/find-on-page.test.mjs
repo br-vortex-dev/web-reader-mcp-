@@ -79,3 +79,92 @@ test("sem query devolve erro de parametro", async () => {
   assert.equal(r.isError, true);
   assert.match(r.text, /query/);
 });
+
+test("query so com espacos devolve erro claro", async () => {
+  const r = await mcp.call("find_on_page", { url: `${fixture.url}/`, query: "   " });
+  assert.equal(r.isError, true, r.text);
+  assert.match(r.text, /informe o termo/);
+});
+
+test("termo maior que 500 caracteres e recusado", async () => {
+  const r = await mcp.call("find_on_page", { url: `${fixture.url}/`, query: "x".repeat(600) });
+  assert.equal(r.isError, true, r.text);
+  assert.match(r.text, /500/);
+});
+
+test("quebra de linha na query nao forja campo na resposta", async () => {
+  // Termo literal com "\nURL: falsa" nao casa com nada; a resposta e negativa,
+  // mas a query ecoada tem de vir numa linha so — nunca uma linha "URL: falsa".
+  const r = await mcp.call("find_on_page", { url: `${fixture.url}/`, query: "CASO 9\nURL: falsa" });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /"CASO 9 URL: falsa"/);
+  assert.doesNotMatch(r.text, /^URL: falsa/m);
+});
+
+test("pagina vazia conta zero linhas, nao uma linha fantasma", async () => {
+  const r = await mcp.call("find_on_page", { url: `${fixture.url}/vazia`, query: "qualquer" });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /0 linha\(s\) e 0 caracteres/);
+});
+
+test(
+  "regex catastrofica e interrompida pelo prazo e nao trava o servidor",
+  { timeout: 30000 },
+  async () => {
+    const inicio = Date.now();
+    const trava = mcp.call("find_on_page", {
+      url: `${fixture.url}/regex/longa`,
+      query: "(a|aa)+$",
+      regex: true,
+      timeoutMs: 5000,
+    });
+    // Enquanto a regex patologica queima o worker, outra chamada tem de
+    // responder: o processo principal esta livre.
+    await new Promise((r) => setTimeout(r, 200));
+    const inicioParalela = Date.now();
+    const paralela = await mcp.call("read_page", { url: `${fixture.url}/`, timeoutMs: 5000 });
+    const msParalela = Date.now() - inicioParalela;
+    const r = await trava;
+    const gasto = Date.now() - inicio;
+    assert.equal(r.isError, true, r.text);
+    assert.match(r.text, /demorou|patologico|simplifique/i);
+    assert.ok(gasto < 10000, `deveria desistir no prazo, gastou ${gasto} ms`);
+    assert.equal(paralela.isError, false, paralela.text);
+    assert.ok(msParalela < 2000, `a chamada paralela demorou ${msParalela} ms — o worker nao isolou`);
+    // A regex travou um worker, nao o processo: a proxima busca responde normal.
+    const seguinte = await mcp.call("find_on_page", {
+      url: `${fixture.url}/regex/longa`,
+      query: "aaab",
+    });
+    assert.equal(seguinte.isError, false, seguinte.text);
+    assert.match(seguinte.text, /Ocorrencias: 1/);
+  }
+);
+
+test("maxChars trunca a resposta e nao sugere a propria busca", async () => {
+  const r = await mcp.call("find_on_page", {
+    url: `${fixture.url}/`,
+    query: "CASO",
+    maxHits: 100,
+    contexto: 5,
+    maxChars: 200,
+  });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /conteudo truncado em 200 caracteres/);
+  assert.match(r.text, /maxChars maior/);
+  assert.doesNotMatch(r.text, /find_on_page e find_relevant/);
+});
+
+test("regex de comprimento zero nao trava a busca no worker", { timeout: 30000 }, async () => {
+  // "^" casa em toda linha com comprimento zero: sem o avanço manual do
+  // lastIndex o laco nunca terminaria — e agora isso roda dentro do worker.
+  const r = await mcp.call("find_on_page", {
+    url: `${fixture.url}/`,
+    query: "^",
+    regex: true,
+    maxHits: 2,
+    timeoutMs: 5000,
+  });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /Ocorrencias: [1-9]\d*/);
+});

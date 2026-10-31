@@ -14,16 +14,19 @@ import { startFixture, startMcp, freePort, SERVER_PATH, TOKEN } from "./helpers.
 let fixture;
 let mcpBloqueando; // padrao de producao
 let mcpLocal; // ALLOW_PRIVATE_HOSTS=1 (fixture local)
+let mcpTeto; // teto de saida total reduzido, para provar o corte
 
 before(async () => {
   fixture = await startFixture();
   mcpBloqueando = await startMcp();
   mcpLocal = await startMcp({ ALLOW_PRIVATE_HOSTS: "1" });
+  mcpTeto = await startMcp({ ALLOW_PRIVATE_HOSTS: "1", MULTI_MAX_TOTAL_CHARS: "3000" });
 });
 
 after(async () => {
   mcpBloqueando?.close();
   mcpLocal?.close();
+  mcpTeto?.close();
   await fixture?.close();
 });
 
@@ -85,6 +88,10 @@ test("crawl com falhas parciais continua e resume os motivos", { timeout: 60000 
 
   // E as paginas que leem continuam no resultado.
   assert.match(r.text, /conteudo ok/);
+
+  // PDF e XML nao sao paginas: se fossem baixados, este marcador apareceria
+  // e as contagens acima mudariam.
+  assert.doesNotMatch(r.text, /NAO-DEVERIA-LER/);
 });
 
 test("crawl sem falhas nao fala em resultado parcial", { timeout: 60000 }, async () => {
@@ -115,6 +122,45 @@ test("maxPages limita tentativas mesmo quando todas falham", { timeout: 60000 },
   assert.match(cabecalho, /1 pagina\(s\) lida\(s\)/, cabecalho);
   assert.match(cabecalho, /3 pagina\(s\) falharam/, cabecalho);
   assert.equal((r.text.match(/# Erro ao ler /g) || []).length, 3, r.text);
+});
+
+// maxPages=1 e um pedido legitimo ("so a raiz"): o numero e o MAXIMO pedido,
+// entao nao pode ser promovido a 2 nem ignorado.
+test("maxPages 1 le so a pagina raiz e avisa que sobraram URLs", { timeout: 60000 }, async () => {
+  const r = await mcpLocal.call("crawl_site", {
+    url: `${fixture.url}/crawl/start`,
+    maxPages: 1,
+    maxChars: 300,
+    timeoutMs: 5000,
+  });
+  assert.equal(r.isError, false, r.text);
+  const cabecalho = r.text.split("\n\n")[0];
+  assert.match(cabecalho, /1 pagina\(s\) lida\(s\)/, cabecalho);
+  assert.match(cabecalho, /limite 1/, cabecalho);
+  assert.match(cabecalho, /URL\(s\) ja descobertas ficaram sem leitura/, cabecalho);
+  assert.doesNotMatch(r.text, /conteudo ok/);
+  assert.doesNotMatch(r.text, /# Erro ao ler/);
+});
+
+// O teto de saida TOTAL (o mesmo do read_multiple_pages) vale no crawl: sem
+// ele, 30 paginas com maxChars alto montavam uma resposta de varios MB.
+test("teto total de saida corta secoes sem derrubar o crawl", { timeout: 60000 }, async () => {
+  const r = await mcpTeto.call("crawl_site", {
+    url: `${fixture.url}/crawl/grandes`,
+    maxPages: 5,
+    maxChars: 4000,
+    timeoutMs: 5000,
+  });
+  assert.equal(r.isError, false, r.text);
+  const cabecalho = r.text.split("\n\n")[0];
+  assert.match(cabecalho, /5 pagina\(s\) lida\(s\)/, cabecalho);
+  assert.match(cabecalho, /TETO DE SAIDA/, cabecalho);
+  assert.match(cabecalho, /teto total de 3000 caracteres/, cabecalho);
+  assert.match(cabecalho, /1 secao\(oes\) truncada\(s\)/, cabecalho);
+  assert.match(cabecalho, /3 secao\(oes\) omitida\(s\)/, cabecalho);
+  assert.doesNotMatch(cabecalho, /RESULTADO PARCIAL/);
+  // A resposta fica perto do teto em vez de somar as 5 secoes inteiras.
+  assert.ok(r.text.length < 6000, `resposta grande demais: ${r.text.length}`);
 });
 
 /* ----------------------- discover_urls: sitemap ------------------------- */
@@ -235,7 +281,7 @@ test("read_multiple_pages respeita o teto de saida total", { timeout: 90000 }, a
       maxChars: 50000,
     });
     assert.equal(r.isError, false, r.text);
-    assert.match(r.text, /conteudo truncado/, `corte nao apareceu: ${r.text.slice(0, 300)}`);
+    assert.match(r.text, /secao truncada pelo teto total/, `corte nao apareceu: ${r.text.slice(0, 300)}`);
     assert.match(r.text, /omitid/i, `aviso de omissao nao apareceu: ${r.text.slice(0, 300)}`);
     assert.doesNotMatch(r.text, /REQ-g3-1/, "a terceira pagina deveria estar omitida");
   } finally {

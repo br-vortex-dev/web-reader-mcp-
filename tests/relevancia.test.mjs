@@ -213,3 +213,52 @@ test("maxTrechos diferente nao reaproveita a resposta da consulta anterior", asy
   assert.equal((tres.text.match(/^## /gm) || []).length, 3);
   assert.equal(deNovo.text, um.text);
 });
+
+test("quebra de linha na consulta nao forja campo na resposta", async () => {
+  const r = await mcp.call("find_relevant", { url: `${fixture.url}/baus`, query: "baús\nURL: falsa" });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /Consulta: "baús URL: falsa"/);
+  assert.doesNotMatch(r.text, /^URL: falsa/m);
+});
+
+test("consulta acima de 500 caracteres e recusada", async () => {
+  const r = await mcp.call("find_relevant", { url: `${fixture.url}/baus`, query: "a".repeat(501) });
+  assert.equal(r.isError, true, r.text);
+  assert.match(r.text, /500/);
+});
+
+test("consulta so com palavras curtas explica o problema", async () => {
+  const r = await mcp.call("find_relevant", { url: `${fixture.url}/baus`, query: "x y" });
+  assert.equal(r.isError, true, r.text);
+  assert.match(r.text, /vazias ou curtas/);
+});
+
+test("maxChars trunca a resposta e nao sugere a propria busca", async () => {
+  const r = await mcp.call("find_relevant", {
+    url: `${fixture.url}/baus`,
+    query: "baús",
+    maxTrechos: 20,
+    maxChars: 250,
+  });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /conteudo truncado em 250 caracteres/);
+  assert.match(r.text, /maxChars maior/);
+  assert.doesNotMatch(r.text, /find_on_page e find_relevant/);
+});
+
+test("recorte nao parte um emoji ao meio", () => {
+  const texto = "a".repeat(1999) + "😀" + "b".repeat(20);
+  const recortado = recortarTrecho(texto, 2000);
+  assert.doesNotMatch(
+    recortado,
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
+  );
+});
+
+test("recorte fecha a cerca de codigo que ficou aberta", () => {
+  const texto = "```js\n" + "const x = 1;\n".repeat(300) + "```";
+  const recortado = recortarTrecho(texto, 500);
+  const cercas = recortado.split("\n").filter((l) => l.trimStart().startsWith("```"));
+  assert.equal(cercas.length % 2, 0, "a cerca tem de ficar fechada");
+  assert.equal(cercas.at(-1).trim(), "```");
+});

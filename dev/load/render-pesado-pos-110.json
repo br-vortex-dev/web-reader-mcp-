@@ -1,0 +1,206 @@
+{
+  "base": "https://web-reader-mcp-13z0.onrender.com",
+  "rotulo": "pos-110",
+  "quando": "2026-10-31T14:19:20.068Z",
+  "aquecimentoMs": 698,
+  "resultados": [
+    {
+      "ferramenta": "tools/list",
+      "alvo": "catalogo",
+      "ok": true,
+      "ms": 215,
+      "status": 200,
+      "chars": 11532,
+      "obs": "13 ferramentas"
+    },
+    {
+      "ferramenta": "read_page",
+      "alvo": "amazon.com",
+      "ok": true,
+      "ms": 1367,
+      "status": 200,
+      "chars": 601,
+      "obs": ""
+    },
+    {
+      "ferramenta": "read_page",
+      "alvo": "nytimes.com",
+      "ok": false,
+      "ms": 293,
+      "status": 200,
+      "chars": 60,
+      "obs": "Erro: HTTP 403 Forbidden ao acessar https://www.nytimes.com/"
+    },
+    {
+      "ferramenta": "read_page",
+      "alvo": "washingtonpost.com",
+      "ok": true,
+      "ms": 2311,
+      "status": 200,
+      "chars": 25588,
+      "obs": ""
+    },
+    {
+      "ferramenta": "read_page",
+      "alvo": "reddit.com",
+      "ok": false,
+      "ms": 260,
+      "status": 200,
+      "chars": 136,
+      "obs": "Erro: Bloqueado por robots.txt de www.reddit.com: o caminho / casa com \"Disallow: /\". Defina ROBOTS_RESPECT=0 para ignorar o robots.txt."
+    },
+    {
+      "ferramenta": "read_page",
+      "alvo": "reuters.com",
+      "ok": false,
+      "ms": 311,
+      "status": 200,
+      "chars": 65,
+      "obs": "Erro: HTTP 401 Http Forbidden ao acessar https://www.reuters.com/"
+    },
+    {
+      "ferramenta": "read_page",
+      "alvo": "guardian.com",
+      "ok": true,
+      "ms": 933,
+      "status": 200,
+      "chars": 25338,
+      "obs": ""
+    },
+    {
+      "ferramenta": "read_page",
+      "alvo": "wikipedia/Brazil",
+      "ok": true,
+      "ms": 797,
+      "status": 200,
+      "chars": 25229,
+      "obs": ""
+    },
+    {
+      "ferramenta": "read_page",
+      "alvo": "stackoverflow/questions",
+      "ok": false,
+      "ms": 299,
+      "status": 200,
+      "chars": 71,
+      "obs": "Erro: HTTP 403 Forbidden ao acessar https://stackoverflow.com/questions"
+    },
+    {
+      "ferramenta": "read_page",
+      "alvo": "guardian (cache quente)",
+      "ok": true,
+      "ms": 219,
+      "status": 200,
+      "chars": 25338,
+      "obs": "esperado: muito menor"
+    },
+    {
+      "ferramenta": "extract_links",
+      "alvo": "bbc.com/news limit 500",
+      "ok": true,
+      "ms": 378,
+      "status": 200,
+      "chars": 9133,
+      "obs": ""
+    },
+    {
+      "ferramenta": "read_multiple_pages",
+      "alvo": "10 sites pesados",
+      "ok": true,
+      "ms": 1605,
+      "status": 200,
+      "chars": 9042,
+      "obs": ""
+    },
+    {
+      "ferramenta": "discover_urls",
+      "alvo": "bbc.com sitemap",
+      "ok": true,
+      "ms": 232,
+      "status": 200,
+      "chars": 291,
+      "obs": ""
+    },
+    {
+      "ferramenta": "crawl_site",
+      "alvo": "iana.org maxPages 5",
+      "ok": true,
+      "ms": 1763,
+      "status": 200,
+      "chars": 6398,
+      "obs": ""
+    },
+    {
+      "ferramenta": "read_dynamic_page",
+      "alvo": "nextjs.org SPA",
+      "ok": true,
+      "ms": 212,
+      "status": 200,
+      "chars": 4349,
+      "obs": ""
+    },
+    {
+      "ferramenta": "read_video",
+      "alvo": "youtube",
+      "ok": true,
+      "ms": 654,
+      "status": 200,
+      "chars": 545,
+      "obs": ""
+    },
+    {
+      "ferramenta": "read_pdf",
+      "alvo": "arxiv 1706.03762",
+      "ok": true,
+      "ms": 1736,
+      "status": 200,
+      "chars": 5231,
+      "obs": ""
+    },
+    {
+      "ferramenta": "read_feed",
+      "alvo": "hnrss frontpage",
+      "ok": true,
+      "ms": 754,
+      "status": 200,
+      "chars": 7184,
+      "obs": ""
+    },
+    {
+      "ferramenta": "read_json",
+      "alvo": "api.github nodejs/node",
+      "ok": true,
+      "ms": 565,
+      "status": 200,
+      "chars": 141,
+      "obs": ""
+    },
+    {
+      "ferramenta": "find_on_page",
+      "alvo": "wikipedia 'Brasil'",
+      "ok": true,
+      "ms": 207,
+      "status": 200,
+      "chars": 4303,
+      "obs": ""
+    },
+    {
+      "ferramenta": "diff_page",
+      "alvo": "guardian (marca)",
+      "ok": true,
+      "ms": 367,
+      "status": 200,
+      "chars": 258,
+      "obs": ""
+    },
+    {
+      "ferramenta": "diff_page",
+      "alvo": "guardian (compara)",
+      "ok": true,
+      "ms": 214,
+      "status": 200,
+      "chars": 150,
+      "obs": ""
+    }
+  ]
+}

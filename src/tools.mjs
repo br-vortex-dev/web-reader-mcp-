@@ -16,8 +16,8 @@
  *
  * QUEM USA
  *   Usado por: server.mjs (stdio) e http-transport.mjs (HTTP).
- *   Importa de: config, conversao, errors, feeds, fetch, html-parser, pdf,
- *   snapshot, video.
+ *   Importa de: busca-linhas, config, conversao, errors, feeds, fetch,
+ *   html-parser, pdf, regex-seguro, snapshot, utils, video.
  */
 
 import {
@@ -35,10 +35,12 @@ import {
   MARGEM_PARADA_DOWNLOAD,
   tetoDownloadPara,
 } from "./config.mjs";
+import { gunzipSync } from "node:zlib";
 import {
   fetchTextCached,
   fetchTextComTeto,
   fetchTextDocumentoCached,
+  fetchBinarioCached,
   validateHttpUrl,
   clampMaxChars,
   clampTimeoutMs,
@@ -82,7 +84,9 @@ import {
   tamanhoDaMarca,
   TEXTO_DA_MARCA,
 } from "./snapshot.mjs";
-import { urlSemCredenciais, chaveCanonica } from "./utils.mjs";
+import { urlSemCredenciais, chaveCanonica, inteiroOuPadrao, emLinha } from "./utils.mjs";
+import { buscarNasLinhas } from "./busca-linhas.mjs";
+import { buscarRegexComLimite, LIMITE_REGEX_MS } from "./regex-seguro.mjs";
 import {
   ParametroInvalidoError,
   LimiteExcedidoError,
@@ -214,11 +218,22 @@ function extractPrimitives(jsCode) {
  * conversão para e a saída diz que parou.
  */
 const LIMITE_MD_JSON = 200_000;
+// Teto do JSON de API que vale a pena PARSEAR: acima disto o custo de CPU não
+// paga a estrutura, e o texto cru (5.000 caracteres) ainda informa.
+const LIMITE_PARSE_API = 100_000;
 
 function jsonToMarkdown(data, depth = 0, seen = new Set(), estado = { chars: 0 }) {
   if (estado.chars >= LIMITE_MD_JSON) return "(limite de dados embutidos atingido)";
   if (data === null || data === undefined) return "";
-  if (typeof data === "string") return data;
+  if (typeof data === "string") {
+    // Texto enorme (campo de artigo dentro do __NEXT_DATA__) não pode ser
+    // copiado inteiro para depois ser truncado no fim: corta no orçamento.
+    const restante = Math.max(0, LIMITE_MD_JSON - estado.chars);
+    const texto =
+      data.length > restante ? data.slice(0, restante) + "(limite de dados embutidos atingido)" : data;
+    estado.chars += texto.length;
+    return texto;
+  }
   if (typeof data === "number" || typeof data === "boolean") return String(data);
   if (depth > 10) return "(profundidade máxima atingida)";
   if (typeof data === "object") {
@@ -231,7 +246,13 @@ function jsonToMarkdown(data, depth = 0, seen = new Set(), estado = { chars: 0 }
           if (estado.chars >= LIMITE_MD_JSON) break;
           const md = jsonToMarkdown(item, depth + 1, seen, estado);
           if (!md) continue;
-          const linha = `- ${md}`;
+          // Objeto dentro de lista já começa com item ("- **campo**..."):
+          // prefixar outro marcador produzia "- - **campo**". A primeira linha
+          // vira o item e as demais ficam aninhadas sob ela.
+          const linha =
+            typeof item === "object" && !Array.isArray(item)
+              ? md.replace(/\n/g, "\n  ")
+              : `- ${md.replace(/\n/g, "\n  ")}`;
           estado.chars += linha.length;
           itens.push(linha);
         }
@@ -243,11 +264,22 @@ function jsonToMarkdown(data, depth = 0, seen = new Set(), estado = { chars: 0 }
         if (value === null || value === undefined) continue;
         const formatted = jsonToMarkdown(value, depth + 1, seen, estado);
         if (!formatted) continue;
-        if (typeof value === "object" && !Array.isArray(value)) {
-          lines.push(`${"  ".repeat(depth)}- **${key}**:`);
-          lines.push(formatted);
+        // A hierarquia vem da indentação das linhas do filho sob o campo. Antes
+        // o filho já vinha indentado pela profundidade e uma lista no campo
+        // saía colada no rótulo ("- **tags**: - a").
+        const cabecalho = `- **${key}**:`;
+        if (typeof value === "object") {
+          lines.push(cabecalho);
+          lines.push("  " + formatted.replace(/\n/g, "\n  "));
+          // O conteúdo de `formatted` já contou lá dentro. Aninhamento faz
+          // parte do texto aparecer duas vezes na conta — de propósito: o
+          // teto é uma trava de memória, e parar um pouco antes é melhor que
+          // montar centenas de KB antes de parar.
+          estado.chars += cabecalho.length;
         } else {
-          lines.push(`${"  ".repeat(depth)}- **${key}**: ${formatted}`);
+          const linha = `${cabecalho} ${formatted}`;
+          lines.push(linha);
+          estado.chars += linha.length;
         }
       }
       return lines.join("\n");
@@ -294,6 +326,8 @@ async function tryInternalApi(html, baseUrl, timeoutMs) {
     let m;
     while ((m = re.exec(html)) !== null) {
       const bruto = m[1];
+      // O padrão não fecha aspas, então um literal de JS malformado pode
+      // capturar um trecho enorme: candidato gigante não é caminho de API.
       if (bruto.length >= 100) continue;
       let url;
       try {
@@ -324,7 +358,22 @@ async function tryInternalApi(html, baseUrl, timeoutMs) {
           signal: controller.signal,
           retries: 0,
         });
-        if (contentType && /json/.test(contentType)) {
+        const ct = String(contentType || "").toLowerCase();
+        // API interna costuma anunciar application/json, mas parte delas manda
+        // text/plain ou nenhum cabeçalho. O começo do corpo desempata: JSON
+        // começa com { ou [ (HTML e XML começam com <).
+        const pareceJson = /json/.test(ct) || /^\s*[{[]/.test(text);
+        if (pareceJson) {
+          // JSON vira estrutura (chaves e listas), que a IA lê; despejado como
+          // string minificada seria uma linha só. O parse tem teto próprio:
+          // resposta gigante ou cortada cai no texto cru, que ainda informa.
+          if (text.length <= LIMITE_PARSE_API) {
+            try {
+              return { url: alvo.url, data: JSON.parse(text) };
+            } catch {
+              // JSON inválido: despejo cru abaixo
+            }
+          }
           return { url: alvo.url, data: text.slice(0, 5000) };
         }
       } catch {
@@ -358,15 +407,25 @@ async function extractEmbeddedData(html, baseUrl, timeoutMs) {
   const windowState = extractWindowState(html);
   if (windowState) sources.push({ nome: "__INITIAL_STATE__", dados: windowState });
   const jsonLd = extractJsonLd(html);
-  if (jsonLd.length > 0) sources.push({ nome: "JSON-LD", dados: jsonLd });
+  if (jsonLd.length > 0) {
+    // A extração devolve a lista de BLOCOS; quando os blocos já são listas (o
+    // formato normal), aninhar mais um nível criava um degrau de lista à toa.
+    sources.push({ nome: "JSON-LD", dados: jsonLd.every(Array.isArray) ? jsonLd.flat() : jsonLd });
+  }
   const apiResults = await tryInternalApi(html, baseUrl, timeoutMs);
   for (const api of apiResults) {
     sources.push({ nome: `API: ${api.url}`, dados: api.data });
   }
   if (sources.length === 0) return null;
+  // Um orçamento SÓ para todas as fontes: antes cada fonte tinha o próprio
+  // teto de 200 mil e a soma passava de um milhão de caracteres montados em
+  // memória antes do truncate. Também poupa trabalho quando a primeira fonte
+  // já enche o orçamento.
+  const estado = { chars: 0 };
   const parts = [];
   for (const source of sources) {
-    const md = jsonToMarkdown(source.dados);
+    if (estado.chars >= LIMITE_MD_JSON) break;
+    const md = jsonToMarkdown(source.dados, 0, new Set(), estado);
     if (md) parts.push(`## ${source.nome}\n${md}`);
   }
   return parts.join("\n\n");
@@ -401,32 +460,39 @@ function htmlIndicaDinamico(html) {
 }
 
 /**
- * Quanto texto visível já basta para considerar a página "lida".
+ * A página parece uma casca de JavaScript — o conteúdo só nasce depois que o
+ * navegador executa scripts?
  *
- * Existem dois limiares, e eles NÃO são contraditórios — respondem perguntas
- * diferentes:
- *
- *   - TEXTO_MINIMO_UTIL (300): abaixo disto, a página quase certamente é uma
- *     casca de JavaScript e vale tentar extrair os dados embutidos. É usado
- *     pelo read_page para decidir se aciona a extração de fallback.
- *
- *   - TEXTO_MINIMO_ESTATICO (500): abaixo disto, a página é considerada
- *     dependente de JavaScript (isDynamicPage). É mais alto porque aqui a
- *     pergunta é outra: "dá para confiar que esta página é estática?". Entre
- *     300 e 500 caracteres a resposta honesta é "não sei" — e o código prefere
- *     dizer que é dinâmica a afirmar que é estática e entregar pouco texto.
+ * read_page e read_dynamic_page precisam da MESMA resposta: quando o read_page
+ * vê casca ele manda o cliente para o read_dynamic_page; se este não
+ * reconhecesse a mesma casca, responderia "página estática (não precisa de
+ * JavaScript)" para o mesmo HTML. Foi o que aconteceu com
+ * quotes.toscrape.com/js: 95 caracteres visíveis num documento de 5,8 KB de
+ * jQuery, entregues como "estática" pelo read_dynamic_page.
  */
-const TEXTO_MINIMO_UTIL = 300;
-const TEXTO_MINIMO_ESTATICO = 500;
+function pareceCascaDeJavaScript(html, textoVisivel) {
+  if (htmlIndicaDinamico(html)) return true;
+  // Desproporção entre bytes e texto: um beacon numa página curta de verdade
+  // não passa do piso nem da proporção (ver CASCA_PROPORCAO).
+  return (
+    TEM_SCRIPT.test(html) &&
+    html.length >= CASCA_PISO_BYTES &&
+    html.length > CASCA_PROPORCAO * (textoVisivel + 1)
+  );
+}
 
 /**
- * Detecta se uma página provavelmente precisa de JavaScript.
- * `visivel` permite reaproveitar a contagem de texto já calculada pelo
- * chamador — a mesma varredura era feita duas vezes por leitura.
+ * Quanto texto visível já basta para considerar a página "lida".
+ *
+ * Abaixo disto a página PODE ser uma casca de JavaScript, mas texto curto
+ * sozinho não prova nada: o example.com entrega 156 caracteres num documento
+ * de 620 bytes, que é a página inteira. Por isso o read_page só aciona os
+ * dados embutidos quando o HTML também traz sinal de casca (marca de
+ * framework, raiz vazia, ou a desproporção medida em CASCA_PROPORCAO). Sem
+ * esse sinal, página curta legítima costumava ser trocada pelo dump do
+ * JSON-LD que quase toda página de produto/notícia carrega.
  */
-function isDynamicPage(html, markdown, visivel = comprimentoVisivel(markdown)) {
-  return htmlIndicaDinamico(html) || visivel < TEXTO_MINIMO_ESTATICO;
-}
+const TEXTO_MINIMO_UTIL = 300;
 
 function comprimentoVisivel(markdown) {
   return markdown.replace(/\s+/g, " ").trim().length;
@@ -467,10 +533,13 @@ function isNavigationUrl(url) {
 
 /**
  * Arquivo que NUNCA é uma página legível: folha de estilo, script, imagem,
- * fonte, mídia ou pacote. O crawl medido em dev/_probe-crawl-fases.mjs gastava
- * 93% do tempo baixando, e uma página inicial típica tem dezenas destes links
- * — baixar um .css de 300 KB para concluir que não tem texto é download
- * jogado fora em cada rodada do BFS.
+ * fonte, mídia, pacote, documento (PDF/Office), sitemap/feed XML ou JSON.
+ * O crawl medido em dev/_probe-crawl-fases.mjs gastava 93% do tempo baixando,
+ * e uma página inicial típica tem dezenas destes links — baixar um .css de
+ * 300 KB para concluir que não tem texto é download jogado fora em cada
+ * rodada do BFS. Documento e XML também não são páginas: ler_pdf/read_document
+ * e extract_links/discover_urls são as ferramentas para eles, e tentar lê-los
+ * como página só gastava uma tentativa do maxPages e sujava o resumo de falhas.
  */
 const EXTENSOES_ASSET = new Set([
   "css", "js", "mjs", "map",
@@ -478,6 +547,8 @@ const EXTENSOES_ASSET = new Set([
   "woff", "woff2", "ttf", "otf", "eot",
   "mp3", "mp4", "m4a", "webm", "ogg", "wav",
   "zip", "gz", "tar", "rar", "7z",
+  "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp",
+  "xml", "json",
 ]);
 
 function ehArquivoEstatico(href) {
@@ -509,7 +580,10 @@ function classifyFetchError(err) {
   const msg = String((err && err.message) || "");
   const code = String((err && err.cause && err.cause.code) || "");
   const texto = `${msg} ${code}`;
-  if (/Host bloqueado/.test(msg)) return "bloqueadas por endereço privado/interno";
+  // "com ..." em TODOS os motivos: o resumo os prefixa com a contagem
+  // ("1 com timeout"), e "1 bloqueadas por..." fazia o número concordar com
+  // um adjetivo no plural.
+  if (/Host bloqueado/.test(msg)) return "com host bloqueado (endereço privado/interno)";
   if (/Redirect inválido: excesso de saltos/.test(msg)) return "com redirects em excesso";
   if (/Resposta muito grande/.test(msg)) return "com resposta grande demais";
   if (/Timeout após|UND_ERR_CONNECT_TIMEOUT|ETIMEDOUT|TimeoutError|timeout/i.test(texto)) return "com timeout";
@@ -615,9 +689,9 @@ export async function toolReadPage(args = {}) {
   const payload = await buscarComTetoInteligente(parsed, { maxChars, timeoutMs });
   const { text: html, finalUrl, contentType } = payload;
   ensureHtml(contentType, html, finalUrl);
-  // O placar do aquecedor só aceita página que o cache comporta — daí a
-  // checagem de tamanho lá dentro. Leitura cortada sem tamanho declarado fica
-  // de fora: não dá para saber se aquecer seria baixar para descartar.
+  // O placar do aquecedor só aceita página que ele consegue baixar inteira —
+  // daí a checagem de tamanho lá dentro. Leitura cortada sem tamanho declarado
+  // fica de fora: não dá para saber se aquecer seria baixar para descartar.
   registrarPedidoQuente(parsed.href, payload);
   if (isConteudoBruto(contentType, html)) {
     return conteudoBrutoResult(html, finalUrl, maxChars);
@@ -625,60 +699,41 @@ export async function toolReadPage(args = {}) {
   const meta = metaMemo(payload);
   let markdown = markdownDaPagina(payload);
   let textoVisivel = comprimentoVisivel(markdown);
-  if (textoVisivel < TEXTO_MINIMO_UTIL && isDynamicPage(html, markdown, textoVisivel)) {
+  // As duas marcas de casca varrem o documento INTEIRO (megabytes nas paginas
+  // grandes) e o resultado so e usado quando o texto e curto — numa pagina
+  // cheia de conteudo ele era jogado fora depois da varredura completa.
+  const cascaDeJavaScript = textoVisivel < TEXTO_MINIMO_UTIL && pareceCascaDeJavaScript(html, textoVisivel);
+  if (cascaDeJavaScript) {
     const dynamicMarkdown = await embeddedMemo(payload, timeoutMs);
     if (dynamicMarkdown && dynamicMarkdown.length > markdown.length) {
       markdown = dynamicMarkdown;
       textoVisivel = comprimentoVisivel(markdown);
     }
   }
-  const { text, truncated } = truncate(markdown, maxChars);
+  const { text, truncated, shown } = truncate(markdown, maxChars);
   // O aviso de "casca de JavaScript" disparava so com 0 caracteres, mas uma
   // pagina renderizada por JS quase sempre deixa migalhas — o <h1>, o link de
   // login. Medido em producao: 95 caracteres entregues como se fossem a pagina
   // toda, sem nada que dissesse "procura noutro lado". O texto curto so vira
   // aviso com o documento a indicar casca (ver CASCA_PROPORCAO): o
-  // contrario troca uma pagina quebada por uma pagina curta.
-  const estaticoCurto = textoVisivel < TEXTO_MINIMO_UTIL;
-  // As duas marcas de casca varrem o documento INTEIRO (megabytes nas paginas
-  // grandes) e o resultado so e usado quando o texto e curto — numa pagina
-  // cheia de conteudo ele era jogado fora depois da varredura completa.
-  const cascaDeJavaScript =
-    estaticoCurto &&
-    (htmlIndicaDinamico(html) ||
-      (TEM_SCRIPT.test(html) && html.length >= CASCA_PISO_BYTES && html.length > CASCA_PROPORCAO * (textoVisivel + 1)));
+  // contrario troca uma pagina quebada por uma pagina curta. Se os dados
+  // embutidos resolveram a pagina, ela ja nao e curta e o aviso nao sai.
+  const continuaCurto = textoVisivel < TEXTO_MINIMO_UTIL;
   let extraLabel =
-    markdown.trim().length === 0 || (estaticoCurto && cascaDeJavaScript)
+    markdown.trim().length === 0 || (continuaCurto && cascaDeJavaScript)
       ? `Aviso: conteudo estatico muito curto (${markdown.trim().length} caracteres) — a pagina provavelmente e renderizada por JavaScript. Tente read_dynamic_page.`
       : undefined;
-  return formatReadResult({ finalUrl, meta, text, truncated, fullLength: fullLengthDe(payload, markdown), extraLabel });
+  return formatReadResult({ finalUrl, meta, text, truncated, shown, fullLength: fullLengthDe(payload, markdown), extraLabel });
 }
 
-function buscarNasLinhas(linhas, matcher, maxContagem = 10000) {
-  const casadas = new Set();
-  let total = 0;
-  let saturada = false;
-  for (let i = 0; i < linhas.length; i++) {
-    matcher.lastIndex = 0;
-    let achou = false;
-    let m;
-    // exec em vez de test: o número de OCORRÊNCIAS deixa de ser o número de
-    // linhas que casaram (uma linha com três "R$" contava como uma).
-    while ((m = matcher.exec(linhas[i])) !== null) {
-      achou = true;
-      total++;
-      // Regex de comprimento zero ("^", "x*") não avança sozinha: sem isto o
-      // laço não termina.
-      if (m[0] === "") matcher.lastIndex++;
-      if (total >= maxContagem) {
-        saturada = true;
-        break;
-      }
-    }
-    if (achou) casadas.add(i);
-    if (saturada) break;
-  }
-  return { total, casadas, saturada };
+/**
+ * Divide o texto em linhas para a busca. Vazio tem ZERO linhas: "" dividido
+ * por "\n" vira [""], uma linha fantasma que fazia página vazia anunciar
+ * "1 linha(s)".
+ */
+function dividirLinhas(texto) {
+  if (!texto) return [];
+  return texto.split("\n");
 }
 
 /**
@@ -691,13 +746,47 @@ function buscarNasLinhas(linhas, matcher, maxContagem = 10000) {
  * `query` aceita texto literal (emoji, acento, pontuação — nada de regex por
  * surpresa) ou expressão regular quando `regex: true`. A busca é
  * case-insensitive por padrão (ligue `matchCase` para diferenciar).
+ *
+ * A regex do chamador roda num worker com prazo (regex-seguro.mjs): um padrão
+ * patológico não trava o servidor inteiro.
  */
 export async function toolFindOnPage(args = {}) {
   const parsed = validateHttpUrl(args.url);
   const query = String(args.query ?? "");
-  if (!query) throw new ParametroInvalidoError("query", "informe o termo a buscar");
+  if (!query.trim()) throw new ParametroInvalidoError("query", "informe o termo a buscar");
+  if (query.length > 500) {
+    throw new ParametroInvalidoError(
+      "query",
+      `${args.regex ? "regex" : "termo"} com mais de 500 caracteres; use um trecho menor`
+    );
+  }
+  // O termo é ecoado numa linha só do cabeçalho: quebra de linha viraria um
+  // campo falso ("URL: ...") e termo gigante empurraria o resto.
+  const termoNaSaida = emLinha(query, 200);
+  // Validação antes da rede: regex inválida não deve custar um download.
+  const flags = args.matchCase ? "g" : "gi";
+  if (args.regex) {
+    // O worker é a proteção de verdade (prazo). Este teste barato recusa de
+    // saída os aninhamentos clássicos, sem esperar 1,5 s para descobrir.
+    if (/(\([^()]*[*+][^()]*\)\s*[*+])|(\[[^\]]*[*+][^\]]*\]\s*[*+])/.test(query)) {
+      throw new ParametroInvalidoError(
+        "query",
+        "regex com quantificador dentro de grupo quantificado (risco de travamento); simplifique o padrão"
+      );
+    }
+    try {
+      new RegExp(query, flags);
+    } catch (err) {
+      throw new ParametroInvalidoError("query", `regex inválida: ${err.message}`);
+    }
+  }
+
   const timeoutMs = clampTimeoutMs(args.timeoutMs);
-  const maxHits = Math.max(1, Math.min(100, Number(args.maxHits) || 20));
+  const maxChars = clampMaxChars(args.maxChars);
+  const pedidoDeHits = Number(args.maxHits);
+  const maxHits = Number.isFinite(pedidoDeHits)
+    ? Math.max(1, Math.min(100, Math.floor(pedidoDeHits)))
+    : 20;
   // `Number(args.contexto) || 1` transformava o 0 (pedido válido: só a linha
   // do acerto, sem vizinhas) em 1. Zero é um valor legítimo; só ausência ou
   // lixo viram o padrão.
@@ -714,34 +803,26 @@ export async function toolFindOnPage(args = {}) {
   let conteudo = bruto ? html.replace(/\r\n?/g, "\n") : markdownMemo(payload);
   let interrompida = !bruto && markdownInterrompida(payload);
 
-  let matcher;
-  if (args.regex) {
-    // Regex do chamador roda sobre linhas da página: um padrão patológico
-    // ("(a+)+$") trava o processo num texto longo — e o processo é o servidor
-    // inteiro. Recusa os aninhamentos clássicos e impõe teto de tamanho.
-    if (query.length > 500) {
-      throw new ParametroInvalidoError("query", "regex com mais de 500 caracteres");
+  const executarBusca = async (linhas) => {
+    if (args.regex) {
+      const resultado = await buscarRegexComLimite(linhas, query, flags);
+      if (resultado.tempoEsgotado) {
+        throw new ParametroInvalidoError(
+          "query",
+          `a regex demorou mais de ${LIMITE_REGEX_MS} ms (padrao patologico?); simplifique o padrao — ` +
+            "evite quantificador dentro de quantificador, como (a+)+"
+        );
+      }
+      return resultado;
     }
-    if (/(\([^()]*[*+][^()]*\)\s*[*+])|(\[[^\]]*[*+][^\]]*\]\s*[*+])/.test(query)) {
-      throw new ParametroInvalidoError(
-        "query",
-        "regex com quantificador dentro de grupo quantificado (risco de travamento); simplifique o padrão"
-      );
-    }
-    try {
-      matcher = new RegExp(query, args.matchCase ? "g" : "gi");
-    } catch (err) {
-      throw new ParametroInvalidoError("query", `regex inválida: ${err.message}`);
-    }
-  } else {
     const escapado = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    matcher = new RegExp(escapado, args.matchCase ? "g" : "gi");
-  }
+    return buscarNasLinhas(linhas, new RegExp(escapado, flags));
+  };
 
   // Trabalha por LINHAS: a linha é a unidade que a IA lê e cita. Cada
   // ocorrência marca a linha dela; o contexto são as linhas em volta.
-  let linhas = conteudo.split("\n");
-  let { total, casadas, saturada } = buscarNasLinhas(linhas, matcher);
+  let linhas = dividirLinhas(conteudo);
+  let resultado = await executarBusca(linhas);
 
   // A parada antecipada converte só a frente da página. Se ela não teve
   // NENHUM acerto, responder "nenhuma ocorrencia" seria mentira quando o termo
@@ -749,12 +830,13 @@ export async function toolFindOnPage(args = {}) {
   // o termo existia mas a busca só cobria os primeiros ~59 mil caracteres).
   // Nesse caso — e só nele — a página é convertida inteira uma vez e a busca
   // roda de novo antes da resposta negativa.
-  if (interrompida && total === 0) {
+  if (interrompida && resultado.total === 0) {
     conteudo = markdownCompleto(payload);
     interrompida = false;
-    linhas = conteudo.split("\n");
-    ({ total, casadas, saturada } = buscarNasLinhas(linhas, matcher));
+    linhas = dividirLinhas(conteudo);
+    resultado = await executarBusca(linhas);
   }
+  const { total, casadas, saturada } = resultado;
 
   // Cobertura da busca. Há dois modos de a ferramenta ver só um pedaço da
   // página: o download cortado no teto de bytes, e a conversão interrompida
@@ -769,12 +851,12 @@ export async function toolFindOnPage(args = {}) {
     : "";
 
   if (total === 0) {
-    return (
-      `Nenhuma ocorrencia de "${query}" em ${finalUrl}.\n` +
+    const saida =
+      `Nenhuma ocorrencia de "${termoNaSaida}" em ${finalUrl}.\n` +
       `A pagina tem ${linhas.length} linha(s) e ${conteudo.length} caracteres. ` +
       `Confira o termo ou leia a pagina com read_page.` +
-      avisoCobertura
-    );
+      avisoCobertura;
+    return truncate(saida, maxChars, { dicaDeBusca: false }).text;
   }
 
   // Constrói os blocos com contexto. O mapa guarda TODAS as linhas que devem
@@ -782,7 +864,10 @@ export async function toolFindOnPage(args = {}) {
   // contexto de um acerto anterior sumia do bloco do acerto seguinte — e o
   // marcador ">" do acerto ficava escondido. Linhas fora do mapa viram uma
   // quebra "..." entre blocos.
-  const indices = [...casadas].sort((a, b) => a - b).slice(0, maxHits);
+  //
+  // O Set preserva a ordem de inserção e a varredura insere em ordem de
+  // linha: os primeiros maxHits já são os menores índices, sem ordenar todos.
+  const indices = [...casadas].slice(0, maxHits);
   const marcadas = new Map();
   for (const idx of indices) {
     const ini = Math.max(0, idx - contexto);
@@ -813,18 +898,20 @@ export async function toolFindOnPage(args = {}) {
 
   const cabecalho =
     `# Busca em: ${finalUrl}\n` +
-    `Termo: "${query}"${args.regex ? " (regex)" : ""}\n` +
+    `Termo: "${termoNaSaida}"${args.regex ? " (regex)" : ""}\n` +
     `Ocorrencias: ${total}${saturada ? "+" : ""} em ${linhas.length} linha(s)` +
     (linhasOcultas > 0 ? ` — exibindo ${usadas} linha(s) com acerto` : "") +
     avisoCobertura;
-  return (
+  const saida =
     cabecalho +
     "\n\n" +
     blocos.join("\n\n...\n\n") +
     (linhasOcultas > 0
       ? `\n\n[... ${linhasOcultas} linha(s) com ocorrencias alem do limite; aumente maxHits ...]`
-      : "")
-  );
+      : "");
+  // Linhas de página podem ser enormes; sem teto, um acerto numa linha de 1 MB
+  // entregava 1 MB. A dica de busca fica desligada: esta É a busca.
+  return truncate(saida, maxChars, { dicaDeBusca: false }).text;
 }
 
 /**
@@ -879,12 +966,17 @@ export async function toolDiffPage(args = {}) {
     void guardarMarca(chave, novaMarca, tamanhoDaMarca(novaMarca));
     return formatarSaidaDiff({
       finalUrl,
+      // primeiraVez = "esta resposta só gravou o ponto, não comparou". Com
+      // force e marca já existente, `forcado` entra em ação: dizer "não havia
+      // marca anterior" seria mentira.
       primeiraVez: true,
+      forcado: Boolean(anterior),
       gravado: true,
       diff: null,
-      hashAntes: null,
+      hashAntes: anterior ? anterior.hash : null,
       hashDepois,
       maxChars,
+      marcaTruncada,
     });
   }
 
@@ -921,30 +1013,109 @@ export async function toolDiffPage(args = {}) {
   });
 }
 
+// Teto de exibição por link. O href de 2 KB cobre qualquer endereço real; o
+// texto de 200 caracteres já basta para escolher o que abrir. Sem teto, uma
+// página quebrada (ou maliciosa) transformava UM link em centenas de KB de
+// resposta — e o limite de quantidade não protege contra isso.
+const TEXTO_DO_LINK_MAX = 200;
+const URL_DO_LINK_MAX = 2048;
+
+/** Texto de uma linha só, com teto de tamanho sem cortar par de surrogados. */
+function encurtarParaLista(valor, limite) {
+  const texto = String(valor).replace(/\s+/g, " ").trim();
+  if (texto.length <= limite) return texto;
+  let corte = limite;
+  const ultimo = texto.charCodeAt(corte - 1);
+  if (ultimo >= 0xd800 && ultimo <= 0xdbff) corte--;
+  return texto.slice(0, corte).trimEnd() + "…";
+}
+
+// Marcador de uma seção que coube só em parte no teto TOTAL de saída do
+// read_multiple_pages. É diferente do aviso de `truncate` (que fala de
+// maxChars POR PÁGINA): aqui aumentar o maxChars não resolve — o teto é da
+// chamada inteira. Antes este corte reaproveitava a mensagem do maxChars e
+// mandava a pessoa aumentar um limite que não era o que tinha cortado.
+const AVISO_TETO_TOTAL =
+  "\n\n[... secao truncada pelo teto total de saida da chamada. " +
+  "Leia esta pagina sozinha (read_page, maxChars maior) para o texto completo ...]";
+
+// Abaixo disto, o que sobra do teto total não paga uma seção: sairiam poucos
+// caracteres de conteúdo mais o aviso de corte, ocupando espaço sem informar.
+const SECAO_MINIMA_CHARS = 1000;
+
 /**
  * Acessa uma página e lista seus links.
+ *
+ * Ordem: primeiro os links do conteúdo, depois os de menu/cabeçalho/rodapé/
+ * barra lateral (o parser guarda os dois grupos separados). O download é o de
+ * DOCUMENTO inteiro — até o teto de 24 MB — porque cortar cedo esconderia
+ * links que moram no fim da página.
  */
 export async function toolExtractLinks(args = {}) {
   const parsed = validateHttpUrl(args.url);
-  const limit = Math.max(1, Math.min(200, Number(args.limit) || 50));
+  // Fração (2.9) vira 2 em vez de um slice silenciosamente arredondado, e
+  // qualquer valor acima de 200 é limitado ao máximo que a ferramenta promete.
+  const limit = Math.max(1, Math.min(200, Math.floor(Number(args.limit) || 50)));
   const timeoutMs = clampTimeoutMs(args.timeoutMs);
   const payload = await fetchTextDocumentoCached(parsed.href, { timeoutMs });
-  const { finalUrl } = payload;
-  ensureHtml("", payload.text, finalUrl);
+  const { finalUrl, contentType, text: html } = payload;
+  // Com o tipo do conteúdo, a recusa vira uma instrução: JSON manda usar
+  // read_json, PDF manda usar read_pdf — antes a dica era sempre genérica.
+  ensureHtml(contentType, html, finalUrl);
   const all = linksMemo(payload);
   const shown = all.slice(0, limit);
-  const lines = [`Links em ${finalUrl}: ${all.length} encontrados, exibindo ${shown.length}.`];
+  let internos = 0;
+  for (const link of all) if (link.internal) internos++;
+  const externos = all.length - internos;
+  const resumo = all.length === 1 ? "1 encontrado" : `${all.length} encontrados`;
+  const detalhe =
+    all.length > 0
+      ? ` (${internos} ${internos === 1 ? "interno" : "internos"}, ` +
+        `${externos} ${externos === 1 ? "externo" : "externos"})`
+      : "";
+  const lines = [`Links em ${finalUrl}: ${resumo}${detalhe}, exibindo ${shown.length}.`];
   if (payload.cortado) {
+    const declarado = payload.bytesDeclarados;
+    const tamanho =
+      declarado && declarado > payload.bytes
+        ? `${payload.bytes} de ${declarado} bytes (~${Math.floor((payload.bytes * 100) / declarado)}%)`
+        : `${payload.bytes} bytes`;
     lines.push(
       `AVISO: documento maior que o teto de download — os links foram extraidos apenas dos ` +
-        `primeiros ${payload.bytes} bytes; pode haver mais no restante da pagina.`
+        `primeiros ${tamanho}; pode haver mais no restante da pagina.`
     );
+  }
+  if (all.length === 0) {
+    lines.push("");
+    if (htmlIndicaDinamico(html)) {
+      lines.push(
+        "A pagina parece montar o conteudo com JavaScript. Use read_dynamic_page " +
+          "para tentar renderizar os links."
+      );
+    } else {
+      lines.push(
+        "A pagina nao tem links http(s). Use discover_urls para procurar sitemap e " +
+          "links internos do site, ou read_page para ler o conteudo."
+      );
+    }
+    return lines.join("\n");
   }
   lines.push("");
   shown.forEach((link, index) => {
-    lines.push(`${index + 1}. ${link.text}`);
-    lines.push(`   ${link.href}${link.internal ? " (interno)" : " (externo)"}`);
+    lines.push(`${index + 1}. ${encurtarParaLista(link.text, TEXTO_DO_LINK_MAX)}`);
+    lines.push(
+      `   ${encurtarParaLista(link.href, URL_DO_LINK_MAX)}` +
+        `${link.internal ? " (interno)" : " (externo)"}`
+    );
   });
+  if (all.length > shown.length) {
+    lines.push("");
+    lines.push(
+      limit < 200
+        ? "Para ver mais, repita com limit maior (maximo 200)."
+        : "A pagina tem mais links que o maximo de 200 exibido."
+    );
+  }
   return lines.join("\n");
 }
 
@@ -957,21 +1128,43 @@ export async function toolReadMultiplePages(args = {}) {
   if (urls.length > MAX_PAGES_PER_CALL) {
     throw new LimiteExcedidoError("URLs", MAX_PAGES_PER_CALL, urls.length);
   }
-  const maxChars = clampMaxChars(args.maxChars ?? DEFAULT_MAX_CHARS);
+  const maxChars = clampMaxChars(args.maxChars);
   const timeoutMs = clampTimeoutMs(args.timeoutMs);
 
+  // Deduplicação pela URL CANÔNICA: `?utm_source=...`, ordem de parâmetros,
+  // fragmento e "/" final são o MESMO endereço. Antes só a string idêntica era
+  // deduplicada, então o clone com rastreio virava outra seção (repetindo o
+  // texto e consumindo o teto de saída) e outra leitura.
   const unicas = [];
   const indice = new Map();
-  for (const u of urls) {
-    if (!indice.has(u)) {
-      indice.set(u, unicas.length);
-      unicas.push(u);
-    }
-  }
+  const primeiraPosicao = new Map();
+  urls.forEach((url, posicao) => {
+    const chave = chaveCanonica(url);
+    if (!primeiraPosicao.has(chave)) primeiraPosicao.set(chave, posicao);
+    if (indice.has(chave)) return;
+    indice.set(chave, unicas.length);
+    unicas.push(url);
+  });
   const duplicadas = urls.length - unicas.length;
 
-  const CONCURRENCY = FETCH_CONCURRENCY;
+  // URLs que nem podem ser pedidas (endereço malformado, esquema errado,
+  // credenciais) são resolvidas AQUI, antes do pool: assim o erro é sempre
+  // exato, mesmo que o prazo da chamada estoure antes de um trabalhador
+  // chegar nelas — antes, uma URL inválida no fim da lista virava "não lida:
+  // o prazo terminou", como se a culpa fosse do relógio.
   const lidos = new Array(unicas.length);
+  for (let posicao = 0; posicao < unicas.length; posicao++) {
+    try {
+      validateHttpUrl(unicas[posicao]);
+    } catch (erro) {
+      lidos[posicao] = {
+        ok: false,
+        text: `# Erro ao ler ${urlSemCredenciais(unicas[posicao])}\n${erro.message}`,
+      };
+    }
+  }
+
+  const CONCURRENCY = FETCH_CONCURRENCY;
   // PRAZO FINAL da chamada inteira.
   //
   // Antes, a resposta só saía quando a ÚLTIMA URL terminasse: 29 páginas
@@ -987,7 +1180,6 @@ export async function toolReadMultiplePages(args = {}) {
   // só, o comportamento tem de ser idêntico ao de antes.
   const prazoMs = Math.min(MAX_PRAZO_MULTI_MS, Math.max(timeoutMs, PRAZO_MINIMO_MULTI_MS));
   const prazoFinal = Date.now() + prazoMs;
-  let estourouPrazo = false;
   // Pool contínuo em vez de lotes de CONCURRENCY com Promise.all por bloco.
   // No lote, os índices seguintes só começavam quando o MAIS LENTO do bloco
   // terminava: 31 URLs rápidas esperavam a 32ª. Aqui cada vaga puxa a próxima
@@ -999,6 +1191,8 @@ export async function toolReadMultiplePages(args = {}) {
     for (;;) {
       const posicao = proximo++;
       if (posicao >= unicas.length) return;
+      // Já resolvida na pré-validação (URL inválida): não gasta vaga.
+      if (lidos[posicao]) continue;
       // Prazo estourado: as vagas param de puxar trabalho novo. As leituras
       // já em curso continuam (e terminam sozinhas), mas não seguram a
       // resposta — o Promise.race abaixo devolve o que houver.
@@ -1020,10 +1214,7 @@ export async function toolReadMultiplePages(args = {}) {
   // o timer pendurado quando o trabalho termina primeiro.
   let timerPrazo;
   const prazo = new Promise((resolve) => {
-    timerPrazo = setTimeout(() => {
-      estourouPrazo = true;
-      resolve();
-    }, prazoMs);
+    timerPrazo = setTimeout(resolve, prazoMs);
   });
   try {
     await Promise.race([trabalho, prazo]);
@@ -1038,18 +1229,16 @@ export async function toolReadMultiplePages(args = {}) {
   const secoes = [];
   let total = 0;
   let omitidas = 0;
+  let cortadas = 0;
   let naoLidas = 0;
-  const primeiraPosicao = new Map();
-  urls.forEach((u, pos) => {
-    if (!primeiraPosicao.has(u)) primeiraPosicao.set(u, pos);
-  });
   urls.forEach((url, posicao) => {
-    const primeiraVez = posicao === primeiraPosicao.get(url);
-    if (!primeiraVez) {
-      secoes.push(`(URL repetida — mesma leitura da seção ${primeiraPosicao.get(url) + 1} acima)`);
+    const chave = chaveCanonica(url);
+    const primeira = primeiraPosicao.get(chave);
+    if (posicao !== primeira) {
+      secoes.push(`(URL repetida — mesma leitura da seção ${primeira + 1} acima)`);
       return;
     }
-    const leitura = lidos[indice.get(url)];
+    const leitura = lidos[indice.get(chave)];
     // Fila barrada pelo prazo: a URL nem chegou a ser pedida. É diferente de
     // erro — nada falhou, o orçamento de tempo acabou. A mensagem diz isso e
     // aponta a saída, senão o cliente lê como se a página estivesse quebrada.
@@ -1067,15 +1256,33 @@ export async function toolReadMultiplePages(args = {}) {
       return;
     }
     const restante = MULTI_MAX_TOTAL_CHARS - total;
-    const texto = leitura.text.length > restante ? truncate(leitura.text, restante).text : leitura.text;
+    let texto = leitura.text;
+    if (texto.length > restante) {
+      const orcamento = restante - AVISO_TETO_TOTAL.length;
+      if (orcamento < SECAO_MINIMA_CHARS) {
+        // Sobra pequena: uma seção de poucos caracteres mais o aviso de corte
+        // não informa nada e ainda ocupa o teto. Melhor marcar como omitida.
+        omitidas++;
+        secoes.push(
+          `(omitida: só sobravam ${restante} caracteres do teto total de ${MULTI_MAX_TOTAL_CHARS} da chamada)`
+        );
+        return;
+      }
+      let corte = orcamento;
+      const ultimo = texto.charCodeAt(corte - 1);
+      if (ultimo >= 0xd800 && ultimo <= 0xdbff) corte--;
+      texto = texto.slice(0, corte) + AVISO_TETO_TOTAL;
+      cortadas++;
+    }
     total += texto.length;
     secoes.push(texto);
   });
 
-  const ok = unicas.filter((u) => lidos[indice.get(u)] && lidos[indice.get(u)].ok).length;
+  const ok = unicas.filter((_, posicao) => lidos[posicao] && lidos[posicao].ok).length;
   const resumo = [
     `Leitura concluida: ${ok}/${unicas.length} paginas OK (ate ${CONCURRENCY} em paralelo).`,
     duplicadas > 0 ? ` ${duplicadas} URL(s) repetida(s) lida(s) uma vez so.` : "",
+    cortadas > 0 ? ` ${cortadas} secao(oes) truncada(s) pelo teto de saida total.` : "",
     omitidas > 0 ? ` ${omitidas} secao(oes) omitida(s) por teto de saida total.` : "",
     naoLidas > 0
       ? ` ${naoLidas} URL(s) nao chegaram a ser lidas: o prazo da chamada terminou — peca de novo, o cache das ja lidas esta quente.`
@@ -1126,86 +1333,148 @@ export async function toolReadDynamicPage(args = {}) {
     return conteudoBrutoResult(html, finalUrl, maxChars);
   }
   const meta = metaMemo(payload);
+  const markdown = markdownDaPagina(payload);
+  const textoVisivel = comprimentoVisivel(markdown);
 
-  const pareceDinamica = htmlIndicaDinamico(html);
+  // Mesma régua do read_page (ver pareceCascaDeJavaScript): quando ele manda o
+  // cliente para cá, esta ferramenta não pode responder "página estática".
+  const pareceDinamica = pareceCascaDeJavaScript(html, textoVisivel);
 
   if (!pareceDinamica) {
-    const markdown = markdownDaPagina(payload);
-    const { text, truncated } = truncate(markdown, maxChars);
+    const { text, truncated, shown } = truncate(markdown, maxChars);
     return formatReadResult({
       finalUrl,
       meta,
       text,
       truncated,
+      shown,
       fullLength: fullLengthDe(payload, markdown),
       extraLabel: "Pagina estatica (nao precisa de JavaScript)",
     });
   }
 
-  const markdown = markdownDaPagina(payload);
-  const estaticoCompleto = markdown.replace(/\s+/g, " ").trim().length >= TEXTO_MINIMO_UTIL;
+  const estaticoCompleto = textoVisivel >= TEXTO_MINIMO_UTIL;
 
   if (estaticoCompleto) {
-    const { text, truncated } = truncate(markdown, maxChars);
+    const { text, truncated, shown } = truncate(markdown, maxChars);
     return formatReadResult({
       finalUrl,
       meta,
       text,
       truncated,
+      shown,
       fullLength: fullLengthDe(payload, markdown),
-      extraLabel: "Conteudo estatico do HTML usado (dados embutidos nao substituiram — markdown completo)",
+      // Os dados embutidos nem foram procurados neste caminho (extraí-los é a
+      // etapa mais cara). O rótulo antigo dizia que "não substituíram", como
+      // se tivessem sido tentados e perdessem.
+      extraLabel: "Conteudo estatico do HTML usado (a pagina ja tem texto suficiente; dados embutidos nao foram extraidos)",
     });
   }
 
   const dynamicMarkdown = await embeddedMemo(payload, timeoutMs);
 
-  if (dynamicMarkdown) {
-    const { text, truncated } = truncate(dynamicMarkdown, maxChars);
+  // Só troca quando o dump é MAIOR: um JSON-LD de 40 caracteres numa casca
+  // que ainda entrega 200 de menu/rodapé não pode fazer o texto sumir.
+  // Mesma regra do read_page.
+  if (dynamicMarkdown && dynamicMarkdown.length > markdown.length) {
+    const { text, truncated, shown } = truncate(dynamicMarkdown, maxChars);
     return formatReadResult({
       finalUrl,
       meta,
       text,
       truncated,
+      shown,
       fullLength: dynamicMarkdown.length,
       extraLabel: "Pagina dinamica — dados extraidos do HTML embutido",
     });
   }
 
-  const { text, truncated } = truncate(markdown, maxChars);
+  const { text, truncated, shown } = truncate(markdown, maxChars);
   return formatReadResult({
     finalUrl,
     meta,
     text,
     truncated,
+    shown,
     fullLength: fullLengthDe(payload, markdown),
-    extraLabel: "Página dinâmica detectada, mas não foi possível extrair dados embutidos. Conteúdo estático abaixo.",
+    extraLabel: dynamicMarkdown
+      ? "Dados embutidos encontrados, mas menores que o texto estatico — texto estatico usado"
+      : "Página dinâmica detectada, mas não foi possível extrair dados embutidos (esta ferramenta não executa JavaScript). Conteúdo estático abaixo.",
   });
 }
 
-/**
- * Descobre as URLs de um site (sitemap.xml ou links internos).
- */
 /**
  * URLs de um sitemap: cada `<loc>` é DECODIFICADO (o XML escreve `&amp;` nos
  * parâmetros; sem decodificar, a URL entregue não abria) e repetições são
  * descartadas — o mesmo endereço costuma aparecer em vários sitemaps filhos,
  * e repetido inflava a contagem e consumia o `limit`.
+ *
+ * Entradas que não são endereço http(s) absoluto (relativas, `javascript:`,
+ * texto solto) ficam de fora: não há como lê-las e elas ocupariam a lista.
+ * O invólucro `<![CDATA[...]]>` também é desembrulhado — é XML válido e
+ * aparece em sitemaps gerados por CMS.
  */
 function locsDoSitemap(texto) {
   const vistos = new Set();
   const urls = [];
-  for (const m of texto.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/g)) {
-    const url = decodeEntities(m[1].trim());
-    if (!url || vistos.has(url)) continue;
+  for (const m of texto.matchAll(/<loc>\s*([\s\S]*?)\s*<\/loc>/g)) {
+    let bruto = m[1].trim();
+    const cdata = bruto.match(/^<!\[CDATA\[([\s\S]*)\]\]>$/);
+    if (cdata) bruto = cdata[1].trim();
+    const url = decodeEntities(bruto);
+    if (!/^https?:\/\//i.test(url) || vistos.has(url)) continue;
+    try {
+      new URL(url);
+    } catch {
+      continue;
+    }
     vistos.add(url);
     urls.push(url);
   }
   return urls;
 }
 
+// Nome de sitemap filho: .xml (com query/fragmento opcional) ou .xml.gz.
+const SITEMAP_FILHO = /\.xml(\.gz)?(?:$|[?#])/i;
+const SITEMAP_GZ = /\.gz(?:$|[?#])/i;
+// Quantos sitemaps filhos são abertos no máximo, e de quantos em quantos. Um
+// index pode listar centenas; abrir tudo para exibir 300 URLs é desperdício.
+// O lote existe para não disparar dezenas de downloads ao mesmo tempo.
+const SITEMAP_MAX_FILHOS = 20;
+const SITEMAP_FILHOS_POR_LOTE = 5;
+
+/**
+ * Baixa um sitemap e devolve `{ text, contentType }`. `.gz` é descompactado
+ * aqui: para o transporte é só binário, e sem isto as URLs de um sitemap
+ * comprimido (comum em sites grandes) não apareciam. O teto de SAÍDA do
+ * gunzip impede que um arquivo pequeno inflado consuma a memória inteira.
+ */
+async function lerTextoDeSitemap(url, timeoutMs) {
+  if (!SITEMAP_GZ.test(url)) {
+    return await fetchTextDocumentoCached(url, { timeoutMs });
+  }
+  const { buffer } = await fetchBinarioCached(url, {
+    timeoutMs,
+    sufixo: "#sitemap",
+    maxBytes: MAX_RESPONSE_BYTES_DOCUMENTO,
+  });
+  // Alguns servidores mandam o .gz JÁ com `content-encoding: gzip` (a MDN
+  // faz isso): o transporte descompacta uma vez e o buffer chega em XML puro.
+  // Descompactar de novo estouraria; os bytes mágicos dizem qual é o caso.
+  const aindaComprimido = buffer[0] === 0x1f && buffer[1] === 0x8b;
+  const descompactado = aindaComprimido
+    ? gunzipSync(buffer, { maxOutputLength: MAX_RESPONSE_BYTES_DOCUMENTO })
+    : buffer;
+  return { text: descompactado.toString("utf8"), contentType: "application/xml" };
+}
+
+/**
+ * Descobre as URLs de um site (sitemap.xml ou links internos).
+ */
 export async function toolDiscoverUrls(args = {}) {
   const parsed = validateHttpUrl(args.url);
   const timeoutMs = clampTimeoutMs(args.timeoutMs);
+  const limite = inteiroOuPadrao(args.limit, 100, 1, 300);
   const origin = `${parsed.protocol}//${parsed.host}`;
   const candidatos = [
     `${origin}/sitemap.xml`,
@@ -1227,7 +1496,7 @@ export async function toolDiscoverUrls(args = {}) {
   const buscas = candidatos.map(async (candidato) => {
     // Sitemap é documento, não página: um sitemap de 40.000 URLs passa fácil
     // do teto duro de 5 MB. O teto de documento evita perder as URLs do fim.
-    const { text, contentType } = await fetchTextDocumentoCached(candidato, { timeoutMs });
+    const { text, contentType } = await lerTextoDeSitemap(candidato, timeoutMs);
     if (!/xml/.test(contentType) && !text.includes("<loc>")) return [];
     return locsDoSitemap(text);
   });
@@ -1246,47 +1515,127 @@ export async function toolDiscoverUrls(args = {}) {
     }
   }
 
-  const filhos = sitemapUrls.filter((u) => /\.xml($|\?)/i.test(u));
-  if (filhos.length > 0 && filhos.length === sitemapUrls.length) {
-    // Mesma economia de cima: até 5 sitemaps filhos em paralelo, não em série.
-    const respostasFilhos = await Promise.allSettled(
-      filhos.slice(0, 5).map(async (filho) => {
-        const { text } = await fetchTextDocumentoCached(filho, { timeoutMs });
-        return locsDoSitemap(text);
-      }),
-    );
-    const expandidas = respostasFilhos.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
-    if (expandidas.length > 0) sitemapUrls = [...new Set(expandidas)];
+  // `.gz` só entra depois que os nomes normais falharam: baixar um sitemap
+  // comprimido em paralelo com o `sitemap.xml` que já respondeu seria um
+  // download inteiro jogado fora em todo site que tem os dois.
+  if (sitemapUrls.length === 0) {
+    try {
+      const { text, contentType } = await lerTextoDeSitemap(`${origin}/sitemap.xml.gz`, timeoutMs);
+      if (/xml/.test(contentType) || text.includes("<loc>")) sitemapUrls = locsDoSitemap(text);
+    } catch {
+      sitemapUrls = [];
+    }
   }
 
-  const limite = Math.max(1, Math.min(300, Number(args.limit) || 100));
+  // Sitemap index: os `<loc>` do arquivo são OUTROS sitemaps. Abre os filhos
+  // até juntar URLs suficientes para o `limit` (ou até o teto de filhos).
+  //
+  // Antes eram só os 5 primeiros, em silêncio: num index de 50 sitemaps, o
+  // resultado cobria 10% do site e nada dizia isso. A expansão agora continua
+  // enquanto faltar URL para exibir, e o cabeçalho declara quantos filhos
+  // foram abertos quando o index é maior que o analisado.
+  const filhos = sitemapUrls.filter((u) => SITEMAP_FILHO.test(u));
+  const indexDeSitemaps = filhos.length > 0 && filhos.length === sitemapUrls.length;
+  let filhosLidos = 0;
+  let filhosFalharam = 0;
+  let indexFalhou = false;
+  if (indexDeSitemaps) {
+    const acumuladas = [];
+    const vistos = new Set();
+    while (filhosLidos < filhos.length && filhosLidos < SITEMAP_MAX_FILHOS && acumuladas.length < limite) {
+      const lote = filhos.slice(filhosLidos, Math.min(filhosLidos + SITEMAP_FILHOS_POR_LOTE, SITEMAP_MAX_FILHOS));
+      const respostasFilhos = await Promise.allSettled(
+        lote.map(async (filho) => {
+          const { text } = await lerTextoDeSitemap(filho, timeoutMs);
+          return locsDoSitemap(text);
+        }),
+      );
+      filhosLidos += lote.length;
+      for (const resposta of respostasFilhos) {
+        if (resposta.status !== "fulfilled") {
+          filhosFalharam++;
+          continue;
+        }
+        for (const url of resposta.value) {
+          if (vistos.has(url)) continue;
+          vistos.add(url);
+          acumuladas.push(url);
+        }
+      }
+    }
+    if (acumuladas.length > 0) {
+      sitemapUrls = acumuladas;
+    } else {
+      // Nenhum filho abriu: listar os endereços dos sitemaps como se fossem
+      // páginas só levaria a IA a tentar ler XML. Melhor cair nos links da
+      // home e dizer o que aconteceu.
+      sitemapUrls = [];
+      indexFalhou = true;
+    }
+  }
 
   if (sitemapUrls.length > 0) {
     const mostradas = sitemapUrls.slice(0, limite);
     const internas = mostradas.filter((u) => hostOf(u) === hostOf(parsed.href));
-    return [
-      `Encontradas ${sitemapUrls.length} URLs no sitemap de ${origin} (exibindo ${mostradas.length}, ${internas.length} do domínio):`,
+    const ressalvas = [];
+    if (filhosLidos > 0 && filhosLidos < filhos.length) {
+      ressalvas.push(`index com ${filhos.length} sitemaps filhos, analisei os ${filhosLidos} primeiros`);
+    }
+    if (filhosFalharam > 0) {
+      ressalvas.push(`${filhosFalharam} sitemap(s) filho(s) nao abriram`);
+    }
+    const indexParcial = ressalvas.length > 0 ? ` — ${ressalvas.join("; ")}` : "";
+    const encontradas =
+      sitemapUrls.length === 1 ? "Encontrada 1 URL" : `Encontradas ${sitemapUrls.length} URLs`;
+    const linhas = [
+      `${encontradas} no sitemap de ${origin} (exibindo ${mostradas.length}, ${internas.length} do domínio)${indexParcial}:`,
       "",
       ...mostradas.map((u, i) => `${i + 1}. ${u}`),
-      "",
-      "Use read_multiple_pages para ler as que interessar.",
-    ].join("\n");
+    ];
+    if (sitemapUrls.length > mostradas.length) {
+      linhas.push("");
+      linhas.push(
+        limite < 300
+          ? "Para ver mais, repita com limit maior (máximo 300)."
+          : "O site tem mais URLs que o máximo de 300 exibido."
+      );
+    }
+    linhas.push("");
+    linhas.push("Use read_multiple_pages para ler as que interessar.");
+    return linhas.join("\n");
   }
 
   const payload = await fetchTextDocumentoCached(parsed.href, { timeoutMs });
-  ensureHtml("", payload.text, payload.finalUrl);
+  ensureHtml(payload.contentType, payload.text, payload.finalUrl);
   const internos = linksMemo(payload).filter((l) => l.internal);
   const mostrados = internos.slice(0, limite);
+  const motivo = indexFalhou
+    ? `Encontrei um index de sitemaps em ${origin}, mas nenhum sitemap filho trouxe URLs.`
+    : `Sitemap não encontrado em ${origin}.`;
   if (mostrados.length === 0) {
-    return `Nenhum sitemap encontrado em ${origin} e a página inicial não tem links internos. Use extract_links ou passe a URL diretamente.`;
+    return `${motivo} A página inicial não tem links internos. Use extract_links ou passe a URL diretamente.`;
   }
-  return [
-    `Sitemap não encontrado em ${origin}. ${internos.length} links internos na página inicial (exibindo ${mostrados.length}):`,
+  const quantidade = internos.length === 1 ? "1 link interno" : `${internos.length} links internos`;
+  const linhas = [
+    `${motivo} ${quantidade} na página inicial (exibindo ${mostrados.length}):`,
     "",
     ...mostrados.map((l, i) => `${i + 1}. ${l.text}\n   ${l.href}`),
-    "",
-    "Use read_multiple_pages para ler as que interessar.",
-  ].join("\n");
+  ];
+  if (payload.cortado) {
+    linhas.push("");
+    linhas.push("Aviso: a página passou do teto de download e foi lida em parte; links do fim podem faltar.");
+  }
+  if (internos.length > mostrados.length) {
+    linhas.push("");
+    linhas.push(
+      limite < 300
+        ? "Para ver mais, repita com limit maior (máximo 300)."
+        : "A página tem mais links que o máximo de 300 exibido."
+    );
+  }
+  linhas.push("");
+  linhas.push("Use read_multiple_pages para ler as que interessar.");
+  return linhas.join("\n");
 }
 
 /**
@@ -1306,9 +1655,11 @@ function linksParaCrawl(payload) {
 }
 
 /**
- * Le UMA pagina e devolve { conteudo, links }. E o unico lugar que conhece o
- * pipeline completo (fetch -> valida -> markdown/cru -> trunca), compartilhado
- * por read_multiple_pages e crawl_site.
+ * Le UMA pagina e devolve { conteudo, links, finalUrl }. E o unico lugar que
+ * conhece o pipeline completo (fetch -> valida -> markdown/cru -> trunca),
+ * compartilhado por read_multiple_pages e crawl_site. O finalUrl importa ao
+ * crawl: depois de um redirect, e o host DELE que define link interno, entao
+ * o cabecalho tem de mostrar esse host, nao o da URL pedida.
  */
 async function lerPaginaCompleta(url, maxChars, timeoutMs) {
   const parsed = validateHttpUrl(url);
@@ -1335,20 +1686,19 @@ async function lerPaginaCompleta(url, maxChars, timeoutMs) {
     return {
       conteudo: conteudoBrutoResult(html, finalUrl, maxChars),
       links: linksParaCrawl(payload),
+      finalUrl,
     };
   }
   const meta = metaMemo(payload);
   const { markdown, links } = markdownELinksMemo(payload);
-  const { text, truncated } = truncate(markdown, maxChars);
+  const { text, truncated, shown } = truncate(markdown, maxChars);
   return {
-    conteudo: formatReadResult({ finalUrl, meta, text, truncated, fullLength: fullLengthDe(payload, markdown) }),
+    conteudo: formatReadResult({ finalUrl, meta, text, truncated, shown, fullLength: fullLengthDe(payload, markdown) }),
     links: filtrarLinksParaCrawl(links, payload),
+    finalUrl,
   };
 }
 
-/**
- * Lê um site sozinho: BFS com extração de links.
- */
 /**
  * Lê UMA página do crawl, sem deixar o erro escapar.
  *
@@ -1364,25 +1714,50 @@ async function lerUmaDoCrawl(url, maxChars, timeoutMs) {
   }
 }
 
-/** Cabeçalho do crawl: quantas páginas foram lidas e, se houve, o resumo das falhas. */
-function cabecalhoDoCrawl({ start, lidas, maxPages, baseHost, falhas }) {
+/**
+ * Cabeçalho do crawl: quantas páginas foram lidas e, se houve, o resumo das
+ * falhas e o que o teto de saída total cortou.
+ */
+function cabecalhoDoCrawl({ start, lidas, maxPages, baseHost, falhas, cortadas, omitidas }) {
   let texto = `Crawl de ${start}: ${lidas} pagina(s) lida(s) (limite ${maxPages}, dominio ${baseHost}).`;
-  if (falhas.length === 0) return texto;
-  const agrupado = new Map();
-  for (const f of falhas) agrupado.set(f.motivo, (agrupado.get(f.motivo) || 0) + 1);
-  const motivos = [...agrupado.entries()].map(([motivo, n]) => `${n} ${motivo}`).join(", ");
-  texto +=
-    `\nRESULTADO PARCIAL: ${falhas.length} pagina(s) falharam — ${motivos}.` +
-    `\nAs paginas marcadas com "# Erro ao ler" abaixo nao foram lidas.`;
+  if (falhas.length > 0) {
+    const agrupado = new Map();
+    for (const f of falhas) agrupado.set(f.motivo, (agrupado.get(f.motivo) || 0) + 1);
+    const motivos = [...agrupado.entries()].map(([motivo, n]) => `${n} ${motivo}`).join(", ");
+    texto +=
+      `\nRESULTADO PARCIAL: ${falhas.length} pagina(s) falharam — ${motivos}.` +
+      `\nAs paginas marcadas com "# Erro ao ler" abaixo nao foram lidas.`;
+  }
+  if (cortadas > 0 || omitidas > 0) {
+    const partes = [];
+    if (cortadas > 0) partes.push(`${cortadas} secao(oes) truncada(s)`);
+    if (omitidas > 0) partes.push(`${omitidas} secao(oes) omitida(s)`);
+    texto +=
+      `\nTETO DE SAIDA: ${partes.join(" e ")} pelo teto total de ` +
+      `${MULTI_MAX_TOTAL_CHARS} caracteres da chamada. ` +
+      `Leia a pagina sozinha (read_page, maxChars maior) para o texto completo.`;
+  }
   return texto;
 }
 
+/**
+ * Lê um site sozinho: BFS a partir da URL, seguindo os links internos.
+ *
+ * Três tetos seguram a chamada: maxPages (tentativas, não só sucessos), o
+ * prazo total e o teto de saída somado (o mesmo do read_multiple_pages).
+ * Quando um deles corta, o texto diz o que ficou de fora — o que já foi lido
+ * continua entregue.
+ */
 export async function toolCrawlSite(args = {}) {
   const start = validateHttpUrl(args.url);
-  const maxPages = Math.max(2, Math.min(30, Number(args.maxPages) || 10));
-  const maxChars = clampMaxChars(args.maxChars ?? 2000);
+  const maxPages = inteiroOuPadrao(args.maxPages, 10, 1, 30);
+  // Lixo no maxChars não pode virar o padrão de UMA página (DEFAULT_MAX_CHARS)
+  // aqui: o valor é por página e ainda multiplica pelo número de páginas.
+  const pedidoMaxChars = args.maxChars == null ? 2000 : Number(args.maxChars);
+  const maxChars = clampMaxChars(Number.isFinite(pedidoMaxChars) ? pedidoMaxChars : 2000);
   const timeoutMs = clampTimeoutMs(args.timeoutMs);
-  const baseHost = hostOf(start.href);
+  let baseHost = hostOf(start.href);
+  const inicio = Date.now();
 
   const visited = new Set([chaveCanonica(start.href)]);
   const queue = [];
@@ -1408,7 +1783,7 @@ export async function toolCrawlSite(args = {}) {
   // "raiz + prazo", sempre mais que o prometido. O prazo é da CHAMADA, não de
   // um pedaço dela.
   const prazoMs = Math.min(MAX_PRAZO_MULTI_MS, Math.max(timeoutMs, PRAZO_MINIMO_MULTI_MS));
-  const prazoFinal = Date.now() + prazoMs;
+  const prazoFinal = inicio + prazoMs;
   let estourouPrazo = false;
 
   /** Enfileira os links ainda não visitados de uma leitura. */
@@ -1429,6 +1804,9 @@ export async function toolCrawlSite(args = {}) {
   // (não faz sentido devolver 10 páginas de um site cuja entrada não abriu).
   try {
     const primeira = await lerPaginaCompleta(start.href, maxChars, timeoutMs);
+    // Depois de um redirect (ex.: encurtador), é o host da página FINAL que
+    // classifica os links como internos. O cabeçalho tem de mostrar esse host.
+    baseHost = hostOf(primeira.finalUrl);
     conteudos.push(primeira.conteudo);
     lidas++;
     enfileirarLinks(primeira.links);
@@ -1482,7 +1860,7 @@ export async function toolCrawlSite(args = {}) {
         // Só os links de uma leitura BEM-SUCEDIDA entram na fila.
         enfileirarLinks(r.links);
       } else {
-        falhas.push({ url: r.url, motivo: classifyFetchError(r.erro), mensagem: r.erro.message });
+        falhas.push({ url: r.url, motivo: classifyFetchError(r.erro) });
         conteudos.push(`# Erro ao ler ${urlSemCredenciais(r.url)}\n${r.erro.message}`);
       }
       acordar();
@@ -1517,13 +1895,60 @@ export async function toolCrawlSite(args = {}) {
     acordar();
   }
 
-  const cabecalho = cabecalhoDoCrawl({ start: start.href, lidas, maxPages, baseHost, falhas });
+  // Teto TOTAL de saída, o mesmo do read_multiple_pages: 30 páginas com
+  // maxChars alto montavam uma resposta de vários MB numa chamada só. A
+  // página inteira continua no cache; o marcador diz como pegá-la sozinha.
+  // As seções inválidas (falhas) passam pelo mesmo orçamento.
+  const secoes = [];
+  let total = 0;
+  let cortadas = 0;
+  let omitidas = 0;
+  for (const conteudo of conteudos) {
+    if (total >= MULTI_MAX_TOTAL_CHARS) {
+      omitidas++;
+      secoes.push(`(omitida: teto de saida de ${MULTI_MAX_TOTAL_CHARS} caracteres ja foi alcancado)`);
+      continue;
+    }
+    const restante = MULTI_MAX_TOTAL_CHARS - total;
+    let texto = conteudo;
+    if (texto.length > restante) {
+      const orcamento = restante - AVISO_TETO_TOTAL.length;
+      if (orcamento < SECAO_MINIMA_CHARS) {
+        omitidas++;
+        secoes.push(
+          `(omitida: so sobravam ${restante} caracteres do teto total de ${MULTI_MAX_TOTAL_CHARS} da chamada)`
+        );
+        continue;
+      }
+      let corte = orcamento;
+      const ultimo = texto.charCodeAt(corte - 1);
+      if (ultimo >= 0xd800 && ultimo <= 0xdbff) corte--;
+      texto = texto.slice(0, corte) + AVISO_TETO_TOTAL;
+      cortadas++;
+    }
+    total += texto.length;
+    secoes.push(texto);
+  }
+
+  // Quantas URLs já descobertas ficaram na fila no instante em que a chamada
+  // parou (limite de páginas ou prazo). O número é tirado aqui: os
+  // trabalhadores em voo ainda podem enfileirar mais depois da resposta.
+  const restantes = queue.length;
+
+  const cabecalho = cabecalhoDoCrawl({ start: start.href, lidas, maxPages, baseHost, falhas, cortadas, omitidas });
+  // O tempo mostrado é o DECORRIDO, não o prazo: quando a raiz sozinha passa
+  // do prazo, a chamada termina bem depois dele e dizer "parou em 15 s" seria
+  // mentira (a medição via dev/_probe-crawl-tempo.mjs apontou o caso).
   const avisoPrazo = estourouPrazo
-    ? `\nPRAZO ENCERRADO: a chamada parou em ${prazoMs} ms antes de ler tudo.` +
+    ? `\nPRAZO ENCERRADO: a chamada parou apos ${Date.now() - inicio} ms (prazo de ${prazoMs} ms) antes de ler tudo.` +
       `\nForam ${lidas} pagina(s) lidas; as que faltaram nao foram tentadas.` +
-      `\nAs paginas ja lidas estao no cache — peca de novo para continuar de onde parou.`
+      `\nAs paginas ja lidas ficam no cache: uma nova chamada reaproveita essas e tenta as que faltaram.`
     : "";
-  return cabecalho + avisoPrazo + "\n\n" + conteudos.join("\n\n========================================\n\n");
+  const avisoFila =
+    restantes > 0
+      ? `\n${restantes} URL(s) ja descobertas ficaram sem leitura nesta chamada (limite de paginas ou prazo).`
+      : "";
+  return cabecalho + avisoPrazo + avisoFila + "\n\n" + secoes.join("\n\n========================================\n\n");
 }
 
 /**

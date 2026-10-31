@@ -9,7 +9,8 @@
  *
  * O QUE ENTRA / O QUE SAI
  *   Entra: a URL + limites (tabelas, linhas por tabela, caracteres).
- *   Sai:   um bloco JSON com [{colunas, linhas, linhasOmitidas}].
+ *   Sai:   um bloco JSON com [{indice, colunas, linhas, linhasOmitidas}] —
+ *          e `colunasOmitidas` na tabela que passar do teto de colunas.
  *
  * LIMITAÇÕES HONESTAS
  *   - colspan/rowspan não são expandidos: cada célula ocupa uma posição, como
@@ -17,6 +18,8 @@
  *     linha de baixo, e não com o valor repetido.
  *   - tabela usada só como layout (site antigo montando a página em <table>)
  *     também aparece; o filtro é o <table>, não a intenção.
+ *   - tabela com mais de 50 colunas é cortada na 50ª; o que ficou de fora é
+ *     informado em `colunasOmitidas`.
  *
  * QUEM USA
  *   Usado por: tools.mjs.
@@ -25,10 +28,16 @@
 
 import { fetchTextDocumentoCached, validateHttpUrl, clampTimeoutMs, clampMaxChars, ensureHtml } from "./fetch.mjs";
 import { htmlToMarkdownComLinks } from "./html-parser.mjs";
-import { inteiroOuPadrao } from "./utils.mjs";
+import { inteiroOuPadrao, emLinha } from "./utils.mjs";
 
 // Célula gigante não pode comer o orçamento da tabela inteira.
 const LIMITE_CELULA = 400;
+// Tabela com milhares de colunas (uma linha larga e muitas curtas) faria a
+// normalização preencher a matriz com vazios e estourar a memória. Nenhuma
+// tabela real chega perto de 50 colunas.
+const MAX_COLUNAS = 50;
+// A URL aparece duas vezes no cabeçalho e é controlada pelo site.
+const LIMITE_URL = 2000;
 
 /**
  * A conversão roda uma vez por payload e fica presa a ele: como o cache serve
@@ -51,16 +60,32 @@ function tabelasDaPagina(payload) {
 
 function textoTimpo(valor, limite = LIMITE_CELULA) {
   const texto = String(valor || "").replace(/\s+/g, " ").trim();
-  return texto.length > limite ? texto.slice(0, limite) + "…" : texto;
+  // emLinha corta sem partir um par de substituição (emoji ao meio).
+  return emLinha(texto, limite);
+}
+
+/** Alguma célula da tabela tem texto? Tabela sem nenhuma é descartada. */
+function temCelulaPreenchida(bruta) {
+  for (const linha of bruta) {
+    for (const celula of linha) {
+      if (String(celula ? celula.texto : "").trim()) return true;
+    }
+  }
+  return false;
 }
 
 /**
- * Transforma as linhas cruas do parser em {colunas, linhas}.
+ * Transforma as linhas cruas do parser em {colunas, linhas, totalLinhas,
+ * colunasOmitidas}.
  * A primeira linha só é cabeçalho quando TODAS as células dela vieram de
  * <th>: tabelas reais usam <th> também na primeira coluna de cada linha, e
  * tratar essa linha como cabeçalho perderia o primeiro registro.
+ *
+ * Só as `maxLinhas` primeiras linhas de dados são montadas: a ferramenta nunca
+ * mostra mais que isso, e materializar uma tabela de 200 mil linhas só para
+ * cortar depois custaria memória e tempo. `totalLinhas` guarda o número real.
  */
-function normalizarTabela(bruta) {
+function normalizarTabela(bruta, maxLinhas) {
   const linhas = bruta.filter((linha) => linha.some((celula) => celula.texto.trim()));
   if (linhas.length === 0) return null;
 
@@ -77,25 +102,37 @@ function normalizarTabela(bruta) {
   for (const linha of corpo) if (linha.length > largura) largura = linha.length;
   if (largura === 0) return null;
 
+  const larguraNaPagina = largura;
+  if (largura > MAX_COLUNAS) largura = MAX_COLUNAS;
+
   const colunas = [];
   for (let i = 0; i < largura; i++) {
     const nome = temCabecalho && primeira[i] ? textoTimpo(primeira[i].texto) : "";
     colunas.push(nome || `coluna ${i + 1}`);
   }
 
-  const linhasFinais = corpo.map((linha) => {
+  const linhasFinais = [];
+  const mostradas = Math.min(corpo.length, maxLinhas);
+  for (let r = 0; r < mostradas; r++) {
+    const origem = corpo[r];
     const valores = [];
-    for (let i = 0; i < largura; i++) valores.push(textoTimpo(linha[i] ? linha[i].texto : ""));
-    return valores;
-  });
+    for (let i = 0; i < largura; i++) valores.push(textoTimpo(origem[i] ? origem[i].texto : ""));
+    linhasFinais.push(valores);
+  }
 
-  return { colunas, linhas: linhasFinais };
+  return {
+    colunas,
+    linhas: linhasFinais,
+    totalLinhas: corpo.length,
+    colunasOmitidas: larguraNaPagina - largura,
+  };
 }
 
 /**
  * As primeiras `quantas` linhas da saída, preservando a ordem das tabelas.
- * Tabela que fica sem linha sai do resultado; as linhas que ela perdeu entram
- * no `linhasOmitidas` dela.
+ * Tabela sem linha de dados (só cabeçalho) continua no resultado com
+ * `linhas: []`; a que fica sem orçamento nem para uma linha sai, e as linhas
+ * que ela perdeu entram no `linhasOmitidas` dela.
  */
 function comLinhas(tabelas, quantas) {
   if (quantas === 0) return [];
@@ -159,43 +196,79 @@ export async function toolReadTables(args = {}) {
 
   const payload = await fetchTextDocumentoCached(parsed.href, { timeoutMs });
   ensureHtml(payload.contentType, payload.text, payload.finalUrl);
+  const url = emLinha(payload.finalUrl, LIMITE_URL);
 
   const brutas = tabelasDaPagina(payload);
   if (brutas.length === 0) {
     return (
-      `# Tabelas: ${payload.finalUrl}\nURL: ${payload.finalUrl}\n\n` +
+      `# Tabelas: ${url}\nURL: ${url}\n\n` +
       `Nenhuma tabela (<table>) encontrada na pagina.` +
       (payload.cortado ? `\nAVISO: o documento foi cortado no teto de download; pode haver tabela depois do corte.` : "")
     );
   }
 
+  // A varredura percorre TODAS as tabelas, e não para na maxTabelas: só assim
+  // o cabeçalho separa "tabela vazia" de "não exibida pelo limite" sem mentir.
   const normalizadas = [];
+  let vazias = 0;
   for (const bruta of brutas) {
-    if (normalizadas.length >= maxTabelas) break;
-    const tabela = normalizarTabela(bruta);
+    if (!temCelulaPreenchida(bruta)) {
+      vazias++;
+      continue;
+    }
+    if (normalizadas.length >= maxTabelas) continue;
+    const tabela = normalizarTabela(bruta, maxLinhas);
     if (tabela) normalizadas.push(tabela);
+    else vazias++;
+  }
+  const validas = brutas.length - vazias;
+
+  if (normalizadas.length === 0) {
+    return (
+      `# Tabelas: ${url}\nURL: ${url}\n\n` +
+      `Nenhuma tabela com dados: ${brutas.length} <table> encontrada(s), todas sem celula preenchida.` +
+      (payload.cortado ? `\nAVISO: o documento foi cortado no teto de download; pode haver tabela depois do corte.` : "")
+    );
   }
 
-  const completas = normalizadas.map((tabela, i) => ({
-    indice: i + 1,
-    colunas: tabela.colunas,
-    linhas: tabela.linhas.slice(0, maxLinhas),
-    linhasOmitidas: Math.max(0, tabela.linhas.length - maxLinhas),
-  }));
+  const completas = normalizadas.map((tabela, i) => {
+    const saida = {
+      indice: i + 1,
+      colunas: tabela.colunas,
+      linhas: tabela.linhas,
+      linhasOmitidas: tabela.totalLinhas - tabela.linhas.length,
+    };
+    // O campo só aparece quando existe coluna de fora: resposta comum não
+    // muda de forma.
+    if (tabela.colunasOmitidas > 0) saida.colunasOmitidas = tabela.colunasOmitidas;
+    return saida;
+  });
   const omitidasPorLinhas = completas.reduce((soma, tabela) => soma + tabela.linhasOmitidas, 0);
 
   // O teto de caracteres corta por TABELA/linha inteira, nunca no meio do
   // JSON: um JSON quebrado é pior que um JSON menor.
   const recorte = limitarPorCaracteres(completas, maxChars);
   const linhasOmitidas = omitidasPorLinhas + recorte.linhasCortadas;
+  // Só conta coluna de fora das tabelas que o leitor realmente recebe; tabela
+  // derrubada pelo teto de caracteres já aparece na linha de "cortadas".
+  const colunasOmitidas = recorte.tabelas.reduce(
+    (soma, tabela) => soma + (tabela.colunasOmitidas || 0),
+    0
+  );
 
   const linhas = [
-    `# Tabelas: ${payload.finalUrl}`,
-    `URL: ${payload.finalUrl}`,
+    `# Tabelas: ${url}`,
+    `URL: ${url}`,
     `Tabelas: ${brutas.length} encontrada(s), exibindo ${recorte.tabelas.length}`,
   ];
-  if (normalizadas.length < brutas.length) {
-    linhas.push(`Tabelas nao exibidas: ${brutas.length - normalizadas.length} (limite de ${maxTabelas} por chamada)`);
+  if (vazias > 0) {
+    linhas.push(`Tabelas vazias: ${vazias} (sem nenhuma celula preenchida)`);
+  }
+  if (normalizadas.length < validas) {
+    linhas.push(`Tabelas nao exibidas: ${validas - normalizadas.length} (limite de ${maxTabelas} por chamada)`);
+  }
+  if (colunasOmitidas > 0) {
+    linhas.push(`Colunas omitidas: ${colunasOmitidas} (limite de ${MAX_COLUNAS} por tabela)`);
   }
   if (recorte.tabelas.length < normalizadas.length) {
     linhas.push(`Tabelas cortadas pelo limite de caracteres: ${normalizadas.length - recorte.tabelas.length}`);

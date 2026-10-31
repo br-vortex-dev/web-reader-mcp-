@@ -19,15 +19,13 @@
  *   a ferramenta: ela degrada para o comportamento só-em-memória.
  * QUEM USA
  *   Usado por: tools.mjs (na ferramenta diff_page), http-transport.mjs (/health).
- *   Importa de: config, fetch, utils.
+ *   Importa de: config, utils.
  */
 
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { CacheLRU } from "./utils.mjs";
-import { chaveCanonica } from "./utils.mjs";
-import { clampTimeoutMs } from "./fetch.mjs";
+import { CacheLRU, chaveCanonica, emLinha, cortarSemPartirEmoji } from "./utils.mjs";
 import { SNAPSHOT_DIR, SNAPSHOT_TTL_MS, SNAPSHOT_MAX_ENTRIES, SNAPSHOT_MAX_BYTES } from "./config.mjs";
 
 // Marcas por URL. TTL generoso (6 h) porque "o que mudou desde ontem" é um uso
@@ -46,6 +44,10 @@ export const gravacoes = { escritas: 0, falhas: 0, lidasDoDisco: 0, descartadas:
 
 /** Teto do texto normalizado guardado numa marca (o hash é o resto). */
 export const TEXTO_DA_MARCA = 64 * 1024;
+// Os avisos ao chamador falam em KB; o número sai da mesma constante que corta
+// a marca, para a mensagem não ficar para trás quando o teto mudar.
+const KB_DA_MARCA = TEXTO_DA_MARCA / 1024;
+const LIMITE_URL = 2000;
 
 let avisosDeDisco = 0;
 let arquivosNoDisco = 0;
@@ -222,7 +224,8 @@ export function carregarSnapshotsDoDisco() {
  * A marca da URL: memória primeiro, disco depois. O passe no disco é o que faz
  * um segundo worker (ou um processo recém-reiniciado) ver a marca que o outro
  * deixou, sem ter que recarregar o diretório inteiro.
- */export function buscarMarca(chave) {
+ */
+export function buscarMarca(chave) {
   const naMemoria = snapshots.get(chave);
   if (naMemoria) return naMemoria.payload;
   const doDisco = lerDoDisco(chave);
@@ -272,8 +275,13 @@ const MAX_CELULAS_LCS = 4_000_000;
  * parágrafo no meio).
  */
 export function diffDeLinhas(antes, depois, { maxLinhas = 4000 } = {}) {
-  const linhasAntes = normalizarParaDiff(antes).split("\n");
-  const linhasDepois = normalizarParaDiff(depois).split("\n");
+  const antesNormalizado = normalizarParaDiff(antes);
+  const depoisNormalizado = normalizarParaDiff(depois);
+  // Texto vazio não tem linha nenhuma: "".split("\n") devolve [""] e comparar
+  // um lado vazio com um cheio inventaria uma "linha removida" que nunca
+  // existiu (acontece na página que ficou sem texto).
+  const linhasAntes = antesNormalizado === "" ? [] : antesNormalizado.split("\n");
+  const linhasDepois = depoisNormalizado === "" ? [] : depoisNormalizado.split("\n");
 
   // Corte do prefixo e do sufixo comuns: o miolo é o que interessa.
   // `inicio` é a primeira linha em que os dois lados diferem; `fimAntes` e
@@ -353,10 +361,20 @@ export function diffDeLinhas(antes, depois, { maxLinhas = 4000 } = {}) {
   return { grande: false, adicionadas, removidas, iguais: adicionadas.length === 0 && removidas.length === 0 };
 }
 
+/**
+ * Teto da resposta. O corte recua quando cairia no meio de um emoji: metade de
+ * um par surrogado chega ao cliente como texto quebrado.
+ */
+function comTeto(texto, maxChars, nota) {
+  if (texto.length <= maxChars) return texto;
+  return `${cortarSemPartirEmoji(texto, maxChars)}\n\n[${nota}]`;
+}
+
 /** Monta a saída em markdown do diff_page. */
 export function formatarSaidaDiff({
   finalUrl,
   primeiraVez,
+  forcado = false,
   gravado,
   diff,
   hashAntes,
@@ -365,24 +383,39 @@ export function formatarSaidaDiff({
   marcaTruncada = false,
 }) {
   const linhas = [];
-  linhas.push(`# Diff: ${finalUrl.split("/").pop() || finalUrl}`);
-  linhas.push(`URL: ${finalUrl}`);
+  // A URL vem do chamador e pode ser comprida: cabeçalho é linha única, com
+  // teto, como nas outras ferramentas.
+  linhas.push(`# Diff: ${emLinha(finalUrl.split("/").pop() || finalUrl, 200)}`);
+  linhas.push(`URL: ${emLinha(finalUrl, LIMITE_URL)}`);
 
   if (primeiraVez) {
-    linhas.push(`Estado: PRIMEIRA leitura — marca gravada agora`);
+    linhas.push(
+      `Estado: ${forcado ? "MARCA REGRAVADA (force)" : "PRIMEIRA leitura — marca gravada agora"}`
+    );
     linhas.push(`Hash: ${hashDepois}`);
     linhas.push("");
     linhas.push(
-      "Nao havia marca anterior desta URL. A proxima chamada compara com este ponto " +
-        "e devolve so o que mudou."
+      forcado
+        ? "A marca anterior foi substituida por esta, sem comparar. A proxima chamada mede a partir daqui."
+        : "Nao havia marca anterior desta URL. A proxima chamada compara com este ponto " +
+          "e devolve so o que mudou."
     );
-    return linhas.join("\n");
+    if (marcaTruncada) {
+      // Avisado já na primeira leitura: quem só vê isto depois da mudança não
+      // tem como saber que o diff nunca enxergou o resto da página.
+      linhas.push("");
+      linhas.push(
+        `Observacao: a marca guarda os primeiros ${KB_DA_MARCA} KB do texto; mudancas alem disso aparecem ` +
+          "no hash, mas nao na lista de linhas."
+      );
+    }
+    return comTeto(linhas.join("\n"), maxChars, `resposta truncada em ${maxChars} caracteres`);
   }
 
   if (!diff || diff.iguais) {
     linhas.push(`Estado: SEM MUDANCA desde a marca anterior`);
     linhas.push(`Hash: ${hashDepois}`);
-    return linhas.join("\n");
+    return comTeto(linhas.join("\n"), maxChars, `resposta truncada em ${maxChars} caracteres`);
   }
 
   if (diff.grande) {
@@ -392,7 +425,7 @@ export function formatarSaidaDiff({
     linhas.push("");
     if (marcaTruncada) {
       linhas.push(
-        "A marca guarda apenas os primeiros 64 KB de texto; a mudanca pode estar fora desse trecho. " +
+        `A marca guarda apenas os primeiros ${KB_DA_MARCA} KB de texto; a mudanca pode estar fora desse trecho. ` +
           "Use read_page ou find_on_page para localiza-la."
       );
     } else {
@@ -401,7 +434,7 @@ export function formatarSaidaDiff({
           "Use read_page ou find_on_page para ver o trecho que interessa."
       );
     }
-    return linhas.join("\n");
+    return comTeto(linhas.join("\n"), maxChars, `resposta truncada em ${maxChars} caracteres`);
   }
 
   linhas.push(`Estado: MUDOU`);
@@ -421,12 +454,17 @@ export function formatarSaidaDiff({
     for (const l of diff.adicionadas) linhas.push(`+ ${l}`);
     linhas.push("");
   }
+  if (marcaTruncada) {
+    linhas.push(
+      `Observacao: o diff linha a linha so enxerga os primeiros ${KB_DA_MARCA} KB guardados na marca; ` +
+        "mudanca no resto da pagina aparece no hash, nao aqui."
+    );
+  }
 
-  const texto = linhas.join("\n");
-  if (texto.length <= maxChars) return texto;
-  return (
-    texto.slice(0, maxChars) +
-    `\n\n[... diff truncado em ${maxChars} caracteres; as contagens acima sao do diff completo ...]`
+  return comTeto(
+    linhas.join("\n"),
+    maxChars,
+    `diff truncado em ${maxChars} caracteres; as contagens acima sao do diff completo`
   );
 }
 
@@ -439,5 +477,3 @@ export function chaveSnapshot(url) {
 export function estatisticasSnapshot() {
   return { ...snapshots.stats(), persistencia: SNAPSHOT_DIR || null, gravacoes: { ...gravacoes } };
 }
-
-export { clampTimeoutMs };

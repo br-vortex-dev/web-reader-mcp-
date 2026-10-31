@@ -20,18 +20,26 @@
  *   - PDF tem ferramenta própria (read_pdf).
  *   - ZIP64 (arquivos acima de 4 GB) não é suportado; o teto de download de
  *     24 MB já barra esse tamanho bem antes.
- *   - Formatação, imagem e comentário não viram texto: só o que está escrito.
+ *   - Formatação e comentário não viram texto; da imagem do EPUB sobra só a
+ *     descrição (alt), quando o arquivo declara.
  *
  * QUEM USA
  *   Usado por: tools.mjs.
- *   Importa de: config, fetch, html-parser, pdf (só a assinatura).
+ *   Importa de: config, fetch, html-parser, pdf (só a assinatura), utils.
  */
 
 import { inflateRawSync } from "node:zlib";
-import { MAX_RESPONSE_BYTES_DOCUMENTO, DEFAULT_MAX_CHARS, HARD_MAX_CHARS } from "./config.mjs";
-import { fetchBinarioCached, validateHttpUrl, clampTimeoutMs, truncate } from "./fetch.mjs";
+import { MAX_RESPONSE_BYTES_DOCUMENTO } from "./config.mjs";
+import {
+  fetchBinarioCached,
+  validateHttpUrl,
+  clampTimeoutMs,
+  clampMaxChars,
+  truncate,
+} from "./fetch.mjs";
 import { htmlToMarkdown, decodeEntities } from "./html-parser.mjs";
 import { parecePdf } from "./pdf.mjs";
+import { emLinha, cortarSemPartirEmoji } from "./utils.mjs";
 
 // Tetos de segurança do ZIP. Um DOCX normal tem poucos MB; um "zip bomb"
 // declara um arquivo pequeno e infla para gigabytes. O teto por entrada e o
@@ -43,6 +51,11 @@ const MAX_SAIDA_BYTES = 40 * 1024 * 1024;
 // sobra para qualquer leitura e mantém a entrada leve.
 const LIMITE_TEXTO = 500_000;
 const MAX_CAPITULOS_EPUB = 100;
+const LIMITE_URL = 2000;
+// O arquivo vem inteiro (até 24 MB) e de servidor que pode estar lento: num
+// teste ao vivo, um EPUB de 200 KB levou 8,3 s na primeira leitura. O prazo
+// padrão de 8 s das páginas transformava download legítimo em timeout.
+const TIMEOUT_PADRAO_MS = 20000;
 
 /* ===================================================================== *
  * ZIP                                                                     *
@@ -166,9 +179,18 @@ function atributoXml(tag, nome) {
 }
 
 /**
+ * A tag começa com esse nome? A fronteira do nome importa: `<w:t` também é
+ * prefixo de `<w:tbl>` e `<w:tab>`; sem ela, abrir uma tabela "abria" um bloco
+ * de texto que nunca fechava e o conteúdo seguinte era engolido.
+ */
+function comecaTag(tag, nome) {
+  return tag.startsWith(`<${nome}`) && /^[\s/>]/.test(tag.charAt(nome.length + 1));
+}
+
+/**
  * Percorre o XML em uma passada e devolve só o texto de conteúdo, usando as
  * tags de estrutura para separar parágrafo, célula e linha. Tudo que não é
- * `<tagTexto>` (propriedade, comentário, revisão) fica de fora.
+ * `<tagTexto>` (propriedade, comentário, instrução) fica de fora.
  */
 function textoDeXml(xml, { tagTexto, tagParagrafo }) {
   let saida = "";
@@ -181,35 +203,38 @@ function textoDeXml(xml, { tagTexto, tagParagrafo }) {
       if (profundidade > 0) saida += decodeEntities(parte);
       continue;
     }
-    // A fronteira do nome importa: `<w:t` também é prefixo de `<w:tbl>` e
-    // `<w:tab>`; sem ela, abrir uma tabela "abria" um bloco de texto que nunca
-    // fechava e o conteúdo seguinte era engolido.
-    const aberturaDeTexto =
-      parte.startsWith(`<${tagTexto}`) &&
-      /^[\s>]/.test(parte.charAt(tagTexto.length + 1)) &&
-      !parte.endsWith("/>");
-    if (aberturaDeTexto) {
+    // XML válido aceita espaço antes do ">": "</w:t >" tem de fechar o bloco
+    // de texto igual a "</w:t>". Sem isto, o bloco ficava aberto e o texto
+    // seguinte (campo, instrução) vazava para a resposta.
+    const tag = parte.replace(/\s+>$/, ">");
+    if (comecaTag(tag, tagTexto) && !tag.endsWith("/>")) {
       profundidade++;
-    } else if (parte === `</${tagTexto}>`) {
+    } else if (tag === `</${tagTexto}>`) {
       if (profundidade > 0) profundidade--;
-    } else if (parte === `</${tagParagrafo}>`) {
+    } else if (tag === `</${tagParagrafo}>`) {
       saida += "\n\n";
-    } else if (parte === "</w:tc>") {
+    } else if (tag === "</w:tc>") {
       saida += " | ";
-    } else if (parte === "</w:tr>") {
+    } else if (tag === "</w:tr>") {
       saida += "\n";
-    } else if (parte === "<w:tab/>" || parte === "<w:tab />") {
+    } else if (comecaTag(tag, "w:tab") && tag.endsWith("/>")) {
       saida += "\t";
-    } else if (parte === "<w:br/>" || parte === "<w:br />" || parte === "<a:br/>" || parte === "<a:br />") {
+    } else if (
+      (comecaTag(tag, "w:br") || comecaTag(tag, "a:br") || comecaTag(tag, "w:cr")) &&
+      tag.endsWith("/>")
+    ) {
+      // <w:br> pode vir com atributo (<w:br w:type="page"/>); a quebra de
+      // linha/page vale do mesmo jeito.
       saida += "\n";
     }
   }
   return saida;
 }
 
-/** Normalização final: sem CRLF, sem linha gigante de espaços, sem vazio triplo. */
+/** Normalização final: sem BOM, sem CRLF, sem linha gigante de espaços, sem vazio triplo. */
 function normalizarTexto(texto) {
   return String(texto || "")
+    .replace(/^\uFEFF/, "")
     .replace(/\r\n?/g, "\n")
     .replace(/[ \t]+\n/g, "\n")
     .replace(/[ \t]{2,}/g, " ")
@@ -319,7 +344,32 @@ function xhtmlParaTexto(xhtml, caminho) {
   const markdown = htmlToMarkdown(xhtml, "https://epub.invalid/" + caminho);
   return markdown
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1");
+    // Link externo (http/https de verdade) fica: é referência que a pessoa
+    // pode querer seguir. Só o link para dentro do próprio livro vira texto.
+    .replace(/\[([^\]]*)\]\(([^)]*)\)/g, (original, texto, url) => {
+      const interno = /^https?:\/\/epub\.invalid\//i.test(url);
+      return /^https?:\/\//i.test(url) && !interno ? original : texto;
+    });
+}
+
+/**
+ * Valor de um `<meta property="...">` do OPF (formato do EPUB 3). O
+ * dcterms:modified mora aqui, não em uma tag `<dc:modified>`.
+ */
+function textoDeMeta(xml, propriedade) {
+  const re = /<meta\b[^>]*>/gi;
+  let tag;
+  while ((tag = re.exec(xml)) !== null) {
+    if (atributoXml(tag[0], "property").toLowerCase() !== propriedade) continue;
+    // <meta .../> não tem valor; sem esta guarda, o fecho de um <meta>
+    // seguinte seria lido como o valor deste.
+    if (tag[0].endsWith("/>")) return "";
+    const inicio = tag.index + tag[0].length;
+    const fim = xml.indexOf("</meta", inicio);
+    if (fim === -1) return "";
+    return decodeEntities(xml.slice(inicio, fim).replace(/<[^>]*>/g, "")).replace(/\s+/g, " ").trim();
+  }
+  return "";
 }
 
 function extrairEpub(buffer, entradas, estado) {
@@ -330,8 +380,18 @@ function extrairEpub(buffer, entradas, estado) {
   const caminhoOpf = achado ? atributoXml(achado[0], "full-path") : "";
   if (!caminhoOpf) return { erro: "o EPUB nao aponta o arquivo OPF no container" };
 
-  const opf = lerTextoZip(buffer, entradas, caminhoOpf, estado);
-  if (!opf) return { erro: `o OPF do EPUB nao foi encontrado (${caminhoOpf})` };
+  let caminhoOpfReal = caminhoOpf;
+  let opf = lerTextoZip(buffer, entradas, caminhoOpf, estado);
+  // O full-path do container pode vir com escape de URL; o nome REAL dentro
+  // do ZIP é o caminho decodificado (o contrário também aparece por aí).
+  const caminhoDecodificado = decodeURIComponentSeguro(caminhoOpf);
+  if (!opf && caminhoDecodificado !== caminhoOpf) {
+    opf = lerTextoZip(buffer, entradas, caminhoDecodificado, estado);
+    if (opf) caminhoOpfReal = caminhoDecodificado;
+  }
+  if (!opf) {
+    return { erro: `o OPF do EPUB nao foi encontrado (${emLinha(caminhoOpf, 200)})` };
+  }
 
   // Manifesto: id → href. Só os documentos XHTML interessam.
   const manifesto = new Map();
@@ -343,6 +403,9 @@ function extrairEpub(buffer, entradas, estado) {
     const tipo = atributoXml(item[0], "media-type");
     if (!id || !href) continue;
     if (tipo && !/xhtml|html/i.test(tipo)) continue;
+    // Item sem media-type declarado: só entra se a extensão for de página;
+    // senão uma imagem sem tipo viraria "texto" binário na resposta.
+    if (!tipo && !/\.x?html?$/i.test(href.split(/[?#]/)[0])) continue;
     manifesto.set(id, href);
   }
 
@@ -353,22 +416,31 @@ function extrairEpub(buffer, entradas, estado) {
     const id = atributoXml(ref[0], "idref");
     if (id && manifesto.has(id)) ordem.push(manifesto.get(id));
   }
+  if (ordem.length === 0) return { erro: "o EPUB nao lista capitulos XHTML no spine" };
 
   const capitulos = [];
   for (const href of ordem.slice(0, MAX_CAPITULOS_EPUB)) {
-    const caminho = juntarCaminho(caminhoOpf, decodeURIComponentSeguro(href));
+    const caminho = juntarCaminho(caminhoOpfReal, decodeURIComponentSeguro(href));
     const xhtml = lerTextoZip(buffer, entradas, caminho, estado);
     if (!xhtml) continue;
     const texto = normalizarTexto(xhtmlParaTexto(xhtml, caminho));
-    if (texto) capitulos.push(texto);
+    // Capítulo que só tem régua, imagem ou moldura não é texto: sem uma letra
+    // ou número, a página inteira viraria um "---" solto no começo da leitura.
+    if (/[\p{L}\p{N}]/u.test(texto)) capitulos.push(texto);
   }
 
   return {
     texto: capitulos.join("\n\n---\n\n"),
     titulo: primeiraTagXml(opf, "dc:title"),
     autor: primeiraTagXml(opf, "dc:creator"),
-    modificado: primeiraTagXml(opf, "dc:date") || primeiraTagXml(opf, "dc:modified"),
+    // EPUB 2 publica dc:date; EPUB 3 publica dcterms:modified como meta.
+    modificado:
+      primeiraTagXml(opf, "dc:date") ||
+      primeiraTagXml(opf, "dc:modified") ||
+      textoDeMeta(opf, "dcterms:modified"),
     unidades: capitulos.length,
+    totalCapitulos: ordem.length,
+    capitulosIgnorados: Math.max(0, ordem.length - MAX_CAPITULOS_EPUB),
   };
 }
 
@@ -395,8 +467,12 @@ function detectarFormato(entradas) {
  * Extrai texto e metadados dos bytes do arquivo. Devolve `{erro}` para os
  * casos previstos (formato não suportado, arquivo protegido) — quem chamou
  * transforma isso numa resposta clara, não numa exceção.
+ *
+ * `contentType` vem do download: a página que às vezes mora no endereço do
+ * arquivo (link de download do Standard Ebooks, por exemplo) chega como
+ * XHTML e merece uma mensagem diferente de "formato desconhecido".
  */
-export function extrairDocumento(buffer) {
+export function extrairDocumento(buffer, contentType = "") {
   if (parecePdf(buffer)) {
     return { formato: "PDF", erro: "este arquivo e um PDF; use read_pdf" };
   }
@@ -404,11 +480,26 @@ export function extrairDocumento(buffer) {
     return {
       formato: "DOC/XLS/PPT antigo",
       erro:
-        "formato binario antigo do Office (97-2003). Converta para DOCX/PPTX ou use " +
-        "read_pdf se for um PDF renomeado",
+        "formato binario antigo do Office (97-2003). Salve uma copia em DOCX/PPTX " +
+        "no Word ou no LibreOffice e leia de novo",
     };
   }
   if (!pareceZip(buffer)) {
+    const inicio = buffer.subarray(0, 200).toString("utf8").trimStart().toLowerCase();
+    // O tipo precisa ser de PÁGINA: os MIME de OOXML contêm "xml" no meio
+    // (`vnd.openxmlformats...`), então `xml` solto marcaria DOCX como página.
+    const tipo = String(contentType).toLowerCase();
+    const ehPagina =
+      /^(?:<!doctype|<html|<\?xml)/.test(inicio) ||
+      /text\/html|application\/xhtml\+xml|application\/xml|text\/xml/.test(tipo);
+    if (ehPagina) {
+      return {
+        formato: "pagina, nao arquivo",
+        erro:
+          "a URL devolveu uma pagina, nao o arquivo: copie o endereco do proprio " +
+          "link de download (.docx, .pptx ou .epub) e tente de novo",
+      };
+    }
     return { formato: "desconhecido", erro: "nao e DOCX, PPTX nem EPUB (nao comeca com assinatura ZIP)" };
   }
 
@@ -440,15 +531,23 @@ export function extrairDocumento(buffer) {
   if (resultado.erro) return { formato, erro: resultado.erro };
 
   const texto = normalizarTexto(resultado.texto);
+  // O corte recua um caractere para não partir um par surrogado (emoji):
+  // metade de um par é texto inválido, que chega quebrado ao cliente.
+  const visivel = cortarSemPartirEmoji(texto, LIMITE_TEXTO);
   return {
     formato,
-    texto: texto.slice(0, LIMITE_TEXTO),
+    texto: visivel,
     caracteres: texto.length,
-    truncado: texto.length > LIMITE_TEXTO,
-    titulo: resultado.titulo || "",
-    autor: resultado.autor || "",
-    modificado: resultado.modificado || "",
+    truncado: visivel.length < texto.length,
+    // Metadados vêm do próprio arquivo (que pode ser hostil): uma linha só e
+    // com teto, para um título de megabytes não empurrar o texto para fora
+    // da resposta.
+    titulo: emLinha(resultado.titulo || "", 300),
+    autor: emLinha(resultado.autor || "", 120),
+    modificado: emLinha(resultado.modificado || "", 40),
     unidades: resultado.unidades || 0,
+    totalCapitulos: resultado.totalCapitulos || 0,
+    capitulosIgnorados: resultado.capitulosIgnorados || 0,
   };
 }
 
@@ -461,38 +560,31 @@ function nomeDoArquivo(url) {
   }
 }
 
-function formatarData(valor) {
-  const texto = String(valor || "").trim();
-  return texto.length > 40 ? texto.slice(0, 40) : texto;
-}
-
 /**
  * Ferramenta read_document.
  */
 export async function toolReadDocument(args = {}) {
   const parsed = validateHttpUrl(args.url);
-  const timeoutMs = clampTimeoutMs(args.timeoutMs);
-  const pedido = Number(args.maxChars);
-  const maxChars = Number.isFinite(pedido)
-    ? Math.max(200, Math.min(HARD_MAX_CHARS, Math.floor(pedido)))
-    : DEFAULT_MAX_CHARS;
+  const timeoutMs = clampTimeoutMs(args.timeoutMs ?? TIMEOUT_PADRAO_MS);
+  const maxChars = clampMaxChars(args.maxChars);
 
   const payload = await fetchBinarioCached(parsed.href, {
     timeoutMs,
     sufixo: "#doc",
     maxBytes: MAX_RESPONSE_BYTES_DOCUMENTO,
     extrair: (p) => {
-      const resultado = extrairDocumento(p.buffer);
+      const resultado = extrairDocumento(p.buffer, p.contentType);
       return { text: resultado.texto || "", extraido: resultado };
     },
   });
 
   const info = payload.extraido || {};
-  const nome = nomeDoArquivo(payload.finalUrl);
+  const nome = emLinha(nomeDoArquivo(payload.finalUrl), 120);
+  const url = emLinha(payload.finalUrl, LIMITE_URL);
 
   if (info.erro) {
     return (
-      `# Documento: ${nome}\nURL: ${payload.finalUrl}\n` +
+      `# Documento: ${nome}\nURL: ${url}\n` +
       (info.formato ? `Formato detectado: ${info.formato}\n` : "") +
       `\nNao foi possivel extrair o texto: ${info.erro}.\n`
     );
@@ -500,27 +592,42 @@ export async function toolReadDocument(args = {}) {
 
   if (!info.texto) {
     return (
-      `# Documento: ${nome}\nURL: ${payload.finalUrl}\nFormato: ${info.formato}\n\n` +
+      `# Documento: ${nome}\nURL: ${url}\nFormato: ${info.formato}\n\n` +
       `O arquivo foi lido, mas nao tem texto extraivel (pode ser so imagem/formatacao).\n`
     );
   }
 
-  const { text, truncated } = truncate(info.texto, maxChars);
+  // O texto é de DOCX/PPTX/EPUB, não de página HTML: a dica de buscar com
+  // find_on_page/find_relevant não vale aqui, então ela fica desligada.
+  const { text, truncated, shown } = truncate(info.texto, maxChars, { dicaDeBusca: false });
   const linhas = [
     `# Documento: ${nome}`,
-    `URL: ${payload.finalUrl}`,
+    `URL: ${url}`,
     `Formato: ${info.formato}`,
   ];
   if (info.titulo) linhas.push(`Titulo: ${info.titulo}`);
   if (info.autor) linhas.push(`Autor: ${info.autor}`);
-  if (info.modificado) linhas.push(`Modificado: ${formatarData(info.modificado)}`);
+  if (info.modificado) linhas.push(`Modificado: ${info.modificado}`);
   if (info.formato === "PPTX") linhas.push(`Slides: ${info.unidades}`);
-  if (info.formato === "EPUB") linhas.push(`Capitulos: ${info.unidades}`);
+  if (info.formato === "EPUB") {
+    const total = info.totalCapitulos || info.unidades;
+    // "N de M" só quando o teto de capítulos cortou alguma coisa: um spine
+    // com página de capa sem texto também dá N < M, mas ali nada ficou de
+    // fora — e a contagem sem explicação parecia corte.
+    linhas.push(
+      `Capitulos: ${info.unidades}` + (info.capitulosIgnorados > 0 ? ` de ${total}` : "")
+    );
+    if (info.capitulosIgnorados > 0) {
+      linhas.push(
+        `AVISO: o EPUB lista ${total} capitulos; o leitor para nos primeiros ${MAX_CAPITULOS_EPUB}.`
+      );
+    }
+  }
   linhas.push(
     `Conteudo: ${info.caracteres}` +
       (info.truncado ? "+" : "") +
       ` caracteres` +
-      (truncated ? ` (exibidos ${text.length})` : "")
+      (truncated ? ` (exibidos ${shown})` : "")
   );
   linhas.push("");
   linhas.push(text);

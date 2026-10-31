@@ -114,7 +114,26 @@ test("devolve o que obteve antes de estourar o orcamento", { timeout: 60000 }, a
     assert.equal(r.isError, false, r.text);
     assert.match(r.text, /valor/, "os dados do probe deveriam estar na saida");
     assert.match(r.text, /"nome":\s*"bom"|nome.*bom/, `saida inesperada: ${r.text}`);
+    // O JSON da API vira estrutura legivel, nao uma linha minificada crua.
+    assert.match(r.text, /- \*\*nome\*\*: bom/, `JSON da API deveria vir estruturado: ${r.text}`);
+    assert.match(r.text, /- \*\*valor\*\*: 42/, `JSON da API deveria vir estruturado: ${r.text}`);
     assert.ok(segundos < 4, `deveria parar no orcamento (~2s), levou ${segundos.toFixed(1)}s`);
+  } finally {
+    mcp.close();
+  }
+});
+
+test("API que responde JSON como text/plain tambem vira estrutura", { timeout: 60000 }, async () => {
+  const mcp = await startMcp({ ALLOW_PRIVATE_HOSTS: "1", API_MAX_CANDIDATES: "1" });
+  try {
+    const url = paginaCom(["/api/texto/cru"]);
+    const r = await mcp.call("read_page", { url, maxChars: 4000, timeoutMs: 10000 });
+    assert.equal(r.isError, false, r.text);
+    // Sem o cheiro do corpo, o candidato text/plain era descartado e os dados
+    // que a API entregou sumiam da leitura.
+    assert.match(r.text, /- \*\*nome\*\*: cru/, `JSON text/plain deveria vir estruturado: ${r.text}`);
+    assert.match(r.text, /- \*\*tipo\*\*: texto puro/, `campos ausentes: ${r.text}`);
+    assert.deepEqual(fixture.probes, ["cru"]);
   } finally {
     mcp.close();
   }

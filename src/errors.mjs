@@ -113,12 +113,28 @@ export class HttpError extends WebReaderError {
   }
 }
 
+// Tipo que não é página HTML tem ferramenta própria. Sem esta pista, a recusa
+// era um beco sem saída: quem chamou sabia que falhou, não o que usar no lugar.
+function dicaParaTipoDeConteudo(contentType) {
+  const ct = String(contentType || "").toLowerCase();
+  if (ct.includes("json")) return " Para JSON, use read_json.";
+  if (ct.includes("pdf")) return " Para PDF, use read_pdf.";
+  if (ct.includes("rss") || ct.includes("atom")) return " Para feeds RSS/Atom, use read_feed.";
+  if (/zip|epub|officedocument|opendocument|msword|ms-excel|ms-powerpoint/.test(ct)) {
+    return " Para documentos (Office, EPUB, ZIP), use read_document.";
+  }
+  if (/^(image|audio|video)\//.test(ct)) {
+    return " O endereço aponta para mídia, não para uma página de texto.";
+  }
+  return " Use read_document, read_json ou read_pdf conforme o tipo do arquivo.";
+}
+
 export class ConteudoNaoHtmlError extends WebReaderError {
   constructor(contentType, url) {
     super(
       contentType
-        ? `O conteúdo retornado não é HTML (content-type: ${contentType})`
-        : "A resposta não parece ser HTML.",
+        ? `O conteúdo retornado não é HTML (content-type: ${contentType}).${dicaParaTipoDeConteudo(contentType)}`
+        : `A resposta não parece ser HTML.${dicaParaTipoDeConteudo(null)}`,
       { code: "CONTEUDO_NAO_HTML", url }
     );
     this.name = "ConteudoNaoHtmlError";

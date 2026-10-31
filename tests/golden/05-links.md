@@ -4,4 +4,4 @@ Veja [outro site](https://outro.com/x?a=1) e [relativo](https://exemplo.com/rela
 
 [![Legenda](https://exemplo.com/img.png)](https://exemplo.com/so-imagem)
 
-!(https://exemplo.com/logo.png)
+![](https://exemplo.com/logo.png)

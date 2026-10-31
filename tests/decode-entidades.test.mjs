@@ -36,6 +36,28 @@ test("codigo fora de faixa fica como texto em vez de lancar", () => {
   assert.equal(decodeEntities("&#999999999;"), "&#999999999;");
 });
 
+test("nome que colide com propriedade do Object nao vira funcao", () => {
+  // A tabela e um objeto literal: "constructor", "toString" e "valueOf"
+  // existem na busca por heranca. Sem a checagem de tipo, um feed contendo
+  // "&constructor;" injetava o codigo-fonte da funcao nativa na saida.
+  assert.equal(decodeEntities("&constructor;"), "&constructor;");
+  assert.equal(decodeEntities("&toString;"), "&toString;");
+  assert.equal(decodeEntities("&valueOf;"), "&valueOf;");
+  assert.equal(decodeEntities("&hasOwnProperty;"), "&hasOwnProperty;");
+  assert.equal(decodeEntities("&__proto__;"), "&__proto__;");
+});
+
+test("referencia numerica invalida vira U+FFFD, nao caractere quebrado", () => {
+  // Surrogate solto (metade de um par) quebraria qualquer corte posterior.
+  assert.equal(decodeEntities("&#xD800;"), "\uFFFD");
+  assert.equal(decodeEntities("&#55296;"), "\uFFFD");
+  assert.equal(decodeEntities("&#xDFFF;"), "\uFFFD");
+  assert.equal(decodeEntities("&#0;"), "\uFFFD");
+  // Par valido e emoji continuam inteiros.
+  assert.equal(decodeEntities("&#x1F600;"), "\u{1F600}");
+  assert.equal(decodeEntities("a&#65;b"), "aAb");
+});
+
 test("'&' sem ';' nao engole o texto seguinte", () => {
   assert.equal(decodeEntities("a & b & c"), "a & b & c");
   assert.equal(decodeEntities("&amp"), "&amp");

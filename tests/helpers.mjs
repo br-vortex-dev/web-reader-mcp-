@@ -66,6 +66,85 @@ export function construirPdfFixture() {
   return Buffer.from(corpo, "latin1");
 }
 
+// Monta um PDF minimo com content stream SEM compressao. O `/Length` direto
+// delimita os bytes exatos, sem depender de "endstream" dentro do conteudo.
+//
+// `prefixo` entra ANTES do %PDF- (BOM/espaço em branco, que o Acrobat tolera);
+// `criptografado` acrescenta /Encrypt ao trailer; `objstm` acrescenta um
+// object stream comprimido (PDF 1.5+) com mais uma pagina dentro, que so um
+// leitor que descomprime consegue contar; `extras` sao content streams a mais
+// (outra pagina), na ordem em que aparecem no arquivo.
+export function construirPdfComConteudo(
+  conteudo,
+  { prefixo = "", criptografado = false, objstm = "", extras = [], imagemAntes = false } = {}
+) {
+  const dados = Buffer.from(conteudo, "latin1");
+  const objetos = [];
+  objetos.push("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+  objetos.push("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+
+  // Com `imagemAntes`, um objeto de imagem CURTO vem logo antes do content
+  // stream: o dicionario /Subtype /Image dele cabe na janela de leitura do
+  // stream seguinte e nao pode contaminar a classificacao.
+  let numConteudo = 4;
+  if (imagemAntes) numConteudo = 5;
+  objetos.push(
+    `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents ${numConteudo} 0 R /Resources << /Font << /F1 ${numConteudo + 1} 0 R >> >> >>\nendobj\n`
+  );
+  if (imagemAntes) {
+    objetos.push(
+      "4 0 obj\n<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 3 >>\nstream\nabc\nendstream\nendobj\n"
+    );
+  }
+  objetos.push(
+    `${numConteudo} 0 obj\n<< /Length ${dados.length} >>\nstream\n` +
+      dados.toString("latin1") +
+      "\nendstream\nendobj\n"
+  );
+  objetos.push(`${numConteudo + 1} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n`);
+
+  for (const extra of extras) {
+    const bytes = Buffer.from(extra, "latin1");
+    const num = objetos.length + 1;
+    objetos.push(
+      `${num} 0 obj\n<< /Length ${bytes.length} >>\nstream\n` +
+        bytes.toString("latin1") +
+        "\nendstream\nendobj\n"
+    );
+  }
+
+  if (objstm) {
+    const comprimido = zlib.deflateSync(Buffer.from(objstm, "latin1"));
+    const num = objetos.length + 1;
+    objetos.push(
+      `${num} 0 obj\n<< /Type /ObjStm /N 1 /First 8 /Filter /FlateDecode /Length ${comprimido.length} >>\nstream\n` +
+        comprimido.toString("latin1") +
+        "\nendstream\nendobj\n"
+    );
+  }
+
+  let trailerExtra = "";
+  if (criptografado) {
+    const num = objetos.length + 1;
+    objetos.push(`${num} 0 obj\n<< /Filter /Standard /V 1 /R 2 >>\nendobj\n`);
+    trailerExtra = ` /Encrypt ${num} 0 R`;
+  }
+
+  let corpo = prefixo + "%PDF-1.4\n";
+  const offsets = [];
+  for (const obj of objetos) {
+    offsets.push(Buffer.byteLength(corpo, "latin1"));
+    corpo += obj;
+  }
+  const inicioXref = Buffer.byteLength(corpo, "latin1");
+  corpo += `xref\n0 ${objetos.length + 1}\n0000000000 65535 f \n`;
+  for (const off of offsets) {
+    corpo += String(off).padStart(10, "0") + " 00000 n \n";
+  }
+  corpo += `trailer\n<< /Size ${objetos.length + 1} /Root 1 0 R${trailerExtra} >>\nstartxref\n${inicioXref}\n%%EOF\n`;
+  return Buffer.from(corpo, "latin1");
+}
+
 // Monta um ZIP minimo para os fixtures de DOCX/PPTX/EPUB.
 //
 // Metodo "armazenado" (sem compressao) e CRC zerado: o leitor do servidor
@@ -187,6 +266,74 @@ export function construirEpubFixture() {
     "OEBPS/cap1.xhtml": capitulo("Capitulo um", "Texto do primeiro capitulo."),
     "OEBPS/cap2.xhtml": capitulo("Capitulo dois", "Texto do segundo capitulo."),
   });
+}
+
+// EPUB com 150 capitulos: passa do teto de 100 do leitor. Serve para provar
+// que a resposta diz quantos ficaram de fora em vez de fingir que o livro
+// tem 100.
+export function construirEpubGrandeFixture() {
+  const container =
+    '<?xml version="1.0" encoding="UTF-8"?>' +
+    '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0">' +
+    '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>' +
+    "</container>";
+  const itens = [];
+  const refs = [];
+  const capitulos = {};
+  for (let i = 1; i <= 150; i++) {
+    itens.push(`<item id="c${i}" href="cap${i}.xhtml" media-type="application/xhtml+xml"/>`);
+    refs.push(`<itemref idref="c${i}"/>`);
+    capitulos[`OEBPS/cap${i}.xhtml`] =
+      `<html><body><p>Capitulo ${i} do livro grande, com texto para a leitura.</p></body></html>`;
+  }
+  const opf =
+    '<?xml version="1.0" encoding="UTF-8"?>' +
+    '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">' +
+    '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Livro grande</dc:title></metadata>' +
+    `<manifest>${itens.join("")}</manifest><spine>${refs.join("")}</spine></package>`;
+  return construirZip({
+    "META-INF/container.xml": container,
+    "OEBPS/content.opf": opf,
+    ...capitulos,
+  });
+}
+
+// EPUB com capitulo de capa que so tem imagem sem descricao: a capa nao pode
+// virar "!(url)" no texto nem entrar na contagem de capitulos lidos.
+export function construirEpubComCapaFixture() {
+  const container =
+    '<?xml version="1.0" encoding="UTF-8"?>' +
+    '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0">' +
+    '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>' +
+    "</container>";
+  const opf =
+    '<?xml version="1.0" encoding="UTF-8"?>' +
+    '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">' +
+    '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Livro com capa</dc:title></metadata>' +
+    '<manifest><item id="capa" href="capa.xhtml" media-type="application/xhtml+xml"/>' +
+    '<item id="c1" href="cap1.xhtml" media-type="application/xhtml+xml"/></manifest>' +
+    '<spine><itemref idref="capa"/><itemref idref="c1"/></spine></package>';
+  return construirZip({
+    "META-INF/container.xml": container,
+    "OEBPS/content.opf": opf,
+    "OEBPS/capa.xhtml": '<html><body><div><img src="capa.jpg" alt=""/></div><hr/></body></html>',
+    "OEBPS/cap1.xhtml": "<html><body><p>Texto do capitulo unico.</p></body></html>",
+  });
+}
+
+// DOCX com um titulo de 9000 caracteres no core.xml: metadado do arquivo nao
+// pode virar cabecalho de 9000 caracteres fora do maxChars.
+export function construirDocxTituloLongoFixture() {
+  const documento =
+    '<?xml version="1.0" encoding="UTF-8"?>' +
+    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' +
+    "<w:p><w:r><w:t>Texto curto do corpo.</w:t></w:r></w:p>" +
+    "</w:body></w:document>";
+  const props =
+    '<cp:coreProperties xmlns:dc="http://purl.org/dc/elements/1.1/">' +
+    `<dc:title>${"A".repeat(9000)}</dc:title>` +
+    "</cp:coreProperties>";
+  return construirZip({ "word/document.xml": documento, "docProps/core.xml": props });
 }
 
 // Porta livre: abre em 0, le a porta atribuida e fecha.
@@ -372,7 +519,38 @@ export async function startFixture({ robots = "regras" } = {}) {
           '<p><a href="/crawl/erro404">Erro 404</a></p>' +
           '<p><a href="/crawl/trava">Trava</a></p>' +
           '<p><a href="/crawl/naohtml">Nao HTML</a></p>' +
+          // Documento e XML nao sao paginas: o crawl tem de deixar os dois de
+          // fora so pelo nome. Se algum for baixado, o marcador aparece e os
+          // numeros do teste parcial mudam (5 lidas em vez de 3).
+          '<p><a href="/crawl/relatorio.pdf">PDF</a></p>' +
+          '<p><a href="/crawl/feed.xml">Feed</a></p>' +
           "</body></html>"
+      );
+      return;
+    }
+    if (path === "/crawl/relatorio.pdf" || path === "/crawl/feed.xml") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        `<!DOCTYPE html><html><head><title>${path}</title></head><body><h1>NAO-DEVERIA-LER</h1></body></html>`
+      );
+      return;
+    }
+    // Paginas grandes para o teste do teto TOTAL de saida do crawl.
+    if (path === "/crawl/grandes") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Grandes</title></head><body><h1>Inicio grande</h1>" +
+          `<p>${"texto ".repeat(50)}</p>` +
+          Array.from({ length: 6 }, (_, i) => `<p><a href="/crawl/grande-${i}">grande ${i}</a></p>`).join("") +
+          "</body></html>"
+      );
+      return;
+    }
+    if (path.startsWith("/crawl/grande-")) {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        `<!DOCTYPE html><html><head><title>${path}</title></head><body><h1>${path}</h1>` +
+          `<p>${"palavra ".repeat(400)}</p></body></html>`
       );
       return;
     }
@@ -456,6 +634,34 @@ export async function startFixture({ robots = "regras" } = {}) {
       return;
     }
 
+    // /jsonld-lista -> JSON-LD em LISTA (o formato normal): cada objeto da
+    // lista tem de ficar aninhado no proprio item, sem os campos virarem
+    // itens soltos no markdown.
+    if (path === "/jsonld-lista") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        '<!DOCTYPE html><html><head><title>Lista</title>' +
+          '<script type="application/ld+json">' +
+          '[{"@type":"Artigo","nome":"Primeiro","palavras":["um","dois"]},{"@type":"Artigo","nome":"Segundo"}]' +
+          "</script></head><body><div id=\"root\"></div></body></html>"
+      );
+      return;
+    }
+
+    // /dinamica-curta -> casca com texto estatico curto porem MAIOR que o dump
+    // embutido. O dump nao pode fazer o texto estatico sumir.
+    if (path === "/dinamica-curta") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Curta</title></head><body>" +
+          '<div id="root"><h1>Migalha estatica</h1>' +
+          `<p>${"Texto estatico curto que nao pode sumir. ".repeat(4)}</p></div>` +
+          '<script id="__NEXT_DATA__" type="application/json">{"id":1}</script>' +
+          "</body></html>"
+      );
+      return;
+    }
+
     // /api/pagina?cands=/a|/b -> pagina curta (markdown < 300 chars) cujo script
     // cita os candidatos. Dispara o extractEmbeddedData do read_page.
     if (path.startsWith("/api/pagina")) {
@@ -476,6 +682,16 @@ export async function startFixture({ robots = "regras" } = {}) {
       probes.push(nome);
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ nome, valor: 42 }));
+      return;
+    }
+
+    // /api/texto/<nome> -> JSON servido como text/plain (API mal configurada,
+    // mas comum no mundo real): o corpo tambem tem de virar estrutura.
+    if (path.startsWith("/api/texto/")) {
+      const nome = path.slice("/api/texto/".length);
+      probes.push(nome);
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.end(JSON.stringify({ nome, tipo: "texto puro" }));
       return;
     }
 
@@ -520,6 +736,18 @@ export async function startFixture({ robots = "regras" } = {}) {
       res.end(
         `<!DOCTYPE html><html><head><title>Pagina Gigante</title></head><body>` +
           `<h1>INICIO-GIGANTE</h1>${blocos}<h1>FIM-GIGANTE</h1></body></html>`
+      );
+      return;
+    }
+
+    // /regex/longa -> uma unica linha com 80 "a" seguidos de "b". O padrao
+    // (a|aa)+$ explode exponencialmente nela: serve para provar que a regex do
+    // chamador tem prazo (worker) e nao trava o servidor.
+    if (path === "/regex/longa") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        `<!DOCTYPE html><html><head><title>Linha Longa</title></head><body>` +
+          `<h1>Alvo de regex</h1><p>${"a".repeat(80)}b</p></body></html>`
       );
       return;
     }
@@ -871,6 +1099,65 @@ export async function startFixture({ robots = "regras" } = {}) {
       return;
     }
 
+    // /curta-jsonld -> pagina curta de VERDADE (menos de 300 caracteres) que
+    // carrega JSON-LD, como toda pagina de produto/noticia. O texto real tem
+    // de sobreviver: o dump do JSON e maior e, antes da correcao, substituia
+    // o texto so porque a pagina era curta.
+    if (path === "/curta-jsonld") {
+      const jsonLd = {
+        "@context": "https://schema.org",
+        "@type": "Recipe",
+        name: "Pao de queijo",
+        recipeIngredient: ["polvilho", "queijo", "ovo", "leite", "sal", "oleo"],
+        recipeInstructions: "Misture tudo e asse por vinte minutos em forno alto.",
+      };
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Pao de queijo</title>" +
+          '<script type="application/ld+json">' +
+          JSON.stringify(jsonLd) +
+          "</script></head><body><h1>Pao de queijo</h1>" +
+          "<p>Misture o polvilho com o queijo e o ovo; asse ate dourar.</p>" +
+          "</body></html>"
+      );
+      return;
+    }
+
+    // /latin1 -> pagina antiga em ISO-8859-1 que declara o charset SO no
+    // <meta>; o cabecalho HTTP vem sem charset. Sem ler a marca, o texto
+    // chegava cheio de caractere quebrado.
+    if (path === "/latin1") {
+      const html =
+        '<!DOCTYPE html><html><head><meta charset="iso-8859-1"><title>Café</title></head>' +
+        "<body><h1>Café da manhã</h1><p>Pão, queijo e café com leite.</p></body></html>";
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(Buffer.from(html, "latin1"));
+      return;
+    }
+
+    // /latin1-antigo -> mesma pagina da /latin1, mas no formato antigo:
+    // http-equiv="Content-Type" com o charset dentro do content.
+    if (path === "/latin1-antigo") {
+      const html =
+        '<!DOCTYPE html><html><head><meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1">' +
+        "<title>Café</title></head><body><p>Pão e café.</p></body></html>";
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(Buffer.from(html, "latin1"));
+      return;
+    }
+
+    // /utf8-falso -> UTF-8 legitimo, cabecalho sem charset, e a palavra
+    // "charset=" dentro do texto de uma description. Isso NAO e declaracao de
+    // charset: confundir os dois estragaria a decodificacao da pagina.
+    if (path === "/utf8-falso") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(
+        '<!DOCTYPE html><html><head><meta name="description" content="config: charset=iso-8859-1 no exemplo">' +
+          "<title>Café</title></head><body><p>Ação e coração.</p></body></html>"
+      );
+      return;
+    }
+
     // BUG-6: 403 definitivo, com contador — retry aparece como contagem > 1.
     if (path === "/negado") {
       contagem.set("/negado", (contagem.get("/negado") || 0) + 1);
@@ -952,6 +1239,181 @@ export async function startFixture({ robots = "regras" } = {}) {
           '<p><a href="/alvo">alvo normal</a></p>' +
           "</body></html>"
       );
+      return;
+    }
+
+    // /links-nav -> menu no topo, conteudo no meio e rodape no fim. A lista
+    // tem de trazer os tres, com o link do conteudo PRIMEIRO.
+    if (path === "/links-nav") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Com menu</title></head><body>" +
+          '<header><nav><a href="/menu">Menu do site</a></nav></header>' +
+          "<main><h1>Artigo</h1><p>Corpo do artigo com texto suficiente para nao parecer casca.</p>" +
+          '<p><a href="/artigo">Artigo completo</a></p></main>' +
+          '<footer><a href="/rodape">Rodape</a>' +
+          '<a href="https://exemplo.org/fora">Fora do site</a></footer>' +
+          "</body></html>"
+      );
+      return;
+    }
+
+    // /links-base -> <base href> muda o endereco de TODOS os links relativos.
+    if (path === "/links-base") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        '<!DOCTYPE html><html><head><title>Com base</title><base href="/sub/"></head><body>' +
+          "<h1>Pagina com base</h1>" +
+          '<p><a href="pagina">Relativa</a> e <a href="/absoluta">Absoluta</a>.</p>' +
+          '<p><a href="foto"><img src="foto.png" alt="Foto"></a></p>' +
+          "<p>Texto de enchimento para o markdown ter o que comparar nesta pagina de teste.</p>" +
+          "</body></html>"
+      );
+      return;
+    }
+
+    // /links-base-invalida -> base que nao e http(s) e ignorada: os relativos
+    // continuam resolvendo contra a URL do documento.
+    if (path === "/links-base-invalida") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        '<!DOCTYPE html><html><head><title>Base invalida</title>' +
+          '<base href="javascript:void(0)"></head><body>' +
+          '<p><a href="pagina">Relativa</a></p></body></html>'
+      );
+      return;
+    }
+
+    // /links-base-depois -> <base> DEPOIS do primeiro link. No navegador ele
+    // vale para a pagina inteira, entao o link anterior tambem muda de base.
+    if (path === "/links-base-depois") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Base depois</title></head><body>" +
+          '<p><a href="pagina">Relativa</a></p>' +
+          '<base href="/sub/">' +
+          "<p>Texto de enchimento desta pagina de teste.</p>" +
+          "</body></html>"
+      );
+      return;
+    }
+
+    // /links-base-script -> um <base> escrito dentro de <script> e texto, nao
+    // tag: nao pode mudar os links. O <base> real, depois dele, e que vale.
+    if (path === "/links-base-script") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Base em script</title>" +
+          "<script>var molde = \"<base href='https://mal.example/'>\";</script>" +
+          '<base href="/bom/"></head><body>' +
+          '<p><a href="pagina">Relativa</a></p></body></html>'
+      );
+      return;
+    }
+
+    // /links-textarea -> marcacao dentro de <textarea> e texto que a pessoa
+    // digitaria, nao link.
+    if (path === "/links-textarea") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Textarea</title></head><body>" +
+          '<textarea><a href="/nao">Nao</a></textarea>' +
+          '<p><a href="/sim">Sim</a></p></body></html>'
+      );
+      return;
+    }
+
+    // /links-grande -> uma ancora que envolve um texto enorme e um href de
+    // 3 KB. A saida tem de sair cortada, nao inteira.
+    if (path === "/links-grande") {
+      const texto = "palavra ".repeat(250);
+      const href = "/" + "a".repeat(3000);
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Link grande</title></head><body>" +
+          `<p><a href="${href}">${texto}</a></p>` +
+          "</body></html>"
+      );
+      return;
+    }
+
+    // /links-duplicado -> primeira aparicao e uma imagem sem alt; a segunda
+    // tem o texto real. Uma linha so, com o texto bom.
+    if (path === "/links-duplicado") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Duplicado</title></head><body>" +
+          '<p><a href="/x"><img src="/i.png"></a></p>' +
+          '<p><a href="/x">Texto real</a></p>' +
+          "</body></html>"
+      );
+      return;
+    }
+
+    // /links-aria-maiusculo -> valor em maiusculas: continua escondido.
+    if (path === "/links-aria-maiusculo") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Aria maiusculo</title></head><body>" +
+          '<div aria-hidden="TRUE"><a href="/oculto">Oculto</a></div>' +
+          '<p><a href="/visivel">Visivel</a></p>' +
+          "</body></html>"
+      );
+      return;
+    }
+
+    // /links-implicitos -> <a> sem fechamento: o segundo <a> fecha o primeiro,
+    // como o navegador faz.
+    if (path === "/links-implicitos") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Implicitos</title></head><body>" +
+          '<p><a href="/um">Um <a href="/dois">Dois</a></p>' +
+          '<p><a href="/sem-fecha">Terceiro sem fecho' +
+          "</body></html>"
+      );
+      return;
+    }
+
+    // /links-muitos -> 250 links. Prova que o limite e limitado a 200 e que a
+    // resposta avisa que ha mais do que o exibido.
+    if (path === "/links-muitos") {
+      let corpo = "<!DOCTYPE html><html><head><title>Muitos</title></head><body>";
+      for (let i = 1; i <= 250; i++) corpo += `<p><a href="/l/${i}">Link ${i}</a></p>`;
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(corpo + "</body></html>");
+      return;
+    }
+
+    // /sem-links -> pagina comum, sem nenhum <a>.
+    if (path === "/sem-links") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Sem links</title></head><body>" +
+          "<h1>Pagina sem links</h1><p>So texto, nenhum ponteiro para outra pagina.</p>" +
+          "</body></html>"
+      );
+      return;
+    }
+
+    // /declarada?kb=N -> pagina com Content-Length explicito. O download e
+    // cortado no teto do teste e o aviso tem de dizer o tamanho DECLARADO.
+    if (path.startsWith("/declarada")) {
+      const u = new URL(path, "http://local");
+      const kb = Math.max(1, Math.min(2048, Number(u.searchParams.get("kb")) || 128));
+      const enchimento = "enchimento ".repeat(Math.max(1, Math.floor((kb * 1024) / 11)));
+      const corpo = Buffer.from(
+        "<!DOCTYPE html><html><head><title>Declarada</title></head><body>" +
+          '<p><a href="/alvo">Alvo</a></p><p>' +
+          enchimento +
+          "</p></body></html>",
+        "utf8"
+      );
+      res.writeHead(200, {
+        "content-type": "text/html; charset=utf-8",
+        "content-length": String(corpo.length),
+      });
+      res.end(corpo);
       return;
     }
 
@@ -1114,6 +1576,54 @@ export async function startFixture({ robots = "regras" } = {}) {
       return;
     }
 
+    // Link .vtt que na verdade cai numa pagina de login: o texto da pagina NAO
+    // pode virar "transcricao" do video.
+    if (path === "/video/falsa.vtt") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Entrar</title></head><body>" +
+          "<h1>PAGINA-DE-LOGIN</h1><p>Faca login para continuar.</p></body></html>"
+      );
+      return;
+    }
+
+    // CDN que rotula o .vtt como text/html: o CORPO e legenda de verdade e
+    // deve ser lido mesmo com o cabecalho errado.
+    if (path === "/video/mal-rotulada.vtt") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nLegenda com rotulo errado.\n");
+      return;
+    }
+
+    // Mesmo caso, mas por dentro do caminho generico: o <track> aponta para a
+    // pagina HTML acima.
+    if (path === "/video/track-html") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Com track html</title>" +
+          '<meta property="og:title" content="Video com track quebrado">' +
+          '<meta property="og:type" content="video.other">' +
+          "</head><body><video controls>" +
+          '<track kind="subtitles" src="/video/falsa.vtt" srclang="pt" label="Portugues">' +
+          "</video></body></html>"
+      );
+      return;
+    }
+
+    // Tags que COMECAM como <video>/<track>/<meta> mas nao sao: o prefixo nao
+    // pode ser confundido com a tag de verdade.
+    if (path === "/video/falsos") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Sem video</title>" +
+          '<metadata property="og:title" content="Falso">' +
+          '<metadata property="og:type" content="video.other">' +
+          '</head><body><video-js data-setup="{}"></video-js>' +
+          '<tracking src="/video/legenda.vtt"></tracking><p>Nada de video aqui.</p></body></html>'
+      );
+      return;
+    }
+
     // ---- fixtures do read_pdf ----
     // PDF de verdade, montado aqui com zlib: content stream com operadores
     // Tj/TD/TJ, comprimido em FlateDecode. Serve para provar a extracao e a
@@ -1128,6 +1638,151 @@ export async function startFixture({ robots = "regras" } = {}) {
     if (path === "/pdf/nao-pdf.pdf") {
       res.writeHead(200, { "content-type": "application/pdf" });
       res.end("%NAO-E-PDF\nisto aqui nao e um pdf de verdade.\n");
+      return;
+    }
+    // PDF sem compressao: parenteses aninhados, Td horizontal entre palavras
+    // e um comentario % que NAO pode virar texto.
+    if (path === "/pdf/recursos.pdf") {
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end(
+        construirPdfComConteudo(
+          "BT\n/F1 12 Tf\n72 720 Td\n(Ola (mundo)!) Tj\n0 -18 Td\n(Primeira) Tj\n60 0 Td\n(Segunda) Tj\n" +
+            "% (comentario que nao e texto) Tj\nET\n"
+        )
+      );
+      return;
+    }
+    // Kerning normal (-20) NAO e espaco; ajuste de palavra (-250) e.
+    if (path === "/pdf/kerning.pdf") {
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end(
+        construirPdfComConteudo(
+          "BT\n/F1 12 Tf\n72 720 Td\n[(Ker) -20 (ning)] TJ\n0 -18 Td\n[(uma) -250 (palavra)] TJ\nET\n"
+        )
+      );
+      return;
+    }
+    // Dois content streams (duas paginas): o fim de um nao pode colar no
+    // comeco do outro.
+    if (path === "/pdf/duas-partes.pdf") {
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end(
+        construirPdfComConteudo("BT\n/F1 12 Tf\n72 720 Td\n(Parte um) Tj\nET\n", {
+          extras: ["BT\n/F1 12 Tf\n72 720 Td\n(Parte dois) Tj\nET\n"],
+        })
+      );
+      return;
+    }
+    // Texto desenhado SO com o operador de aspas simples ('), sem Tj/TJ.
+    if (path === "/pdf/aspas.pdf") {
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end(construirPdfComConteudo("BT\n/F1 12 Tf\n72 720 Td\n(Aspas) '\n(Simples) '\nET\n"));
+      return;
+    }
+    // Escapes de string: octal (\134 = "\") e barra no fim da linha
+    // (continuacao, que NAO entra no texto).
+    if (path === "/pdf/escapes.pdf") {
+      const conteudo = String.raw`BT
+/F1 12 Tf
+72 720 Td
+(Octal \134 e continua\
+aqui) Tj
+ET
+`;
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end(construirPdfComConteudo(conteudo));
+      return;
+    }
+    // Imagem CURTA imediatamente antes do content stream: o /Subtype /Image
+    // dela nao pode fazer o texto ser descartado.
+    if (path === "/pdf/imagem-curta.pdf") {
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end(
+        construirPdfComConteudo("BT\n/F1 12 Tf\n72 720 Td\n(Texto depois da imagem curta) Tj\nET\n", {
+          imagemAntes: true,
+        })
+      );
+      return;
+    }
+    // A palavra "endstream" dentro do proprio conteudo: so um leitor que
+    // respeita o /Length declarado extrai as duas linhas inteiras.
+    if (path === "/pdf/endstream-literal.pdf") {
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end(
+        construirPdfComConteudo(
+          "BT\n/F1 12 Tf\n72 720 Td\n(A palavra endstream aparece aqui) Tj\n0 -18 Td\n" +
+            "(Depois dela o texto continua) Tj\nET\n"
+        )
+      );
+      return;
+    }
+    // PDF protegido por senha (/Encrypt): sem texto extraivel, com o motivo
+    // declarado em vez do aviso generico de OCR.
+    if (path === "/pdf/criptografado.pdf") {
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end(construirPdfComConteudo("q 612 0 0 792 0 0 cm /Im1 Do Q\n", { criptografado: true }));
+      return;
+    }
+    // PDF so de imagem (escaneado): nenhum operador de texto.
+    if (path === "/pdf/escaneado.pdf") {
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end(construirPdfComConteudo("q 612 0 0 792 0 0 cm /Im1 Do Q\n"));
+      return;
+    }
+    // BOM e espacos ANTES do %PDF-, aceitos pelo Acrobat.
+    if (path === "/pdf/bom.pdf") {
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end(
+        construirPdfComConteudo("BT\n/F1 12 Tf\n72 720 Td\n(PDF com BOM no comeco) Tj\nET\n", {
+          prefixo: "\xef\xbb\xbf\n \r\n",
+        })
+      );
+      return;
+    }
+    // Titulo posicionado com Td e paragrafo seguinte posicionado com Tm, em
+    // blocos BT separados (padrao do pdfTeX real): nao podem sair colados.
+    if (path === "/pdf/dois-blocos.pdf") {
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end(
+        construirPdfComConteudo(
+          "BT\n/F1 12 Tf\n72 720 Td\n(Titulo da secao) Tj\nET\n" +
+            "BT\n/F1 10 Tf\n1 0 0 1 72 690 Tm\n(Paragrafo seguinte) Tj\nET\n"
+        )
+      );
+      return;
+    }
+    // Pagina duplicada: o mesmo objeto de pagina aparece solto E dentro do
+    // object stream (sobra de atualizacao incremental). A arvore diz 1 e o
+    // total nao pode virar 2.
+    if (path === "/pdf/paginas-duplicadas.pdf") {
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end(
+        construirPdfComConteudo("BT\n/F1 12 Tf\n72 720 Td\n(Pagina unica) Tj\nET\n", {
+          objstm: "6 0 << /Type /Page /Parent 2 0 R >>\n7 0 << /Type /Pages /Kids [3 0 R] /Count 1 >>\n",
+        })
+      );
+      return;
+    }
+    // PDF 1.5: a segunda pagina mora dentro de um object stream comprimido.
+    if (path === "/pdf/objstm.pdf") {
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end(
+        construirPdfComConteudo("BT\n/F1 12 Tf\n72 720 Td\n(Pagina um) Tj\nET\n", {
+          objstm: "6 0 << /Type /Page /Parent 2 0 R >>\n7 0 << /Type /Pages /Count 2 >>\n",
+        })
+      );
+      return;
+    }
+    // Mesmo PDF com query string e com espaco codificado: o titulo sao deve
+    // mostrar o nome do arquivo, limpo.
+    if (path === "/pdf/nome-sujo.pdf?versao=2") {
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end(construirPdfFixture());
+      return;
+    }
+    if (path === "/pdf/relatorio%20final.pdf") {
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end(construirPdfFixture());
       return;
     }
 
@@ -1196,6 +1851,129 @@ export async function startFixture({ robots = "regras" } = {}) {
       );
       return;
     }
+    // Anuncio RELATIVO do feed: o href precisa sair absoluto para a IA usar.
+    if (path === "/feed/relativo.html") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Pagina com feed relativo</title>" +
+          '<link rel="alternate" type="application/feed+json" href="/feed/rss.xml">' +
+          "</head><body><h1>Blog</h1></body></html>"
+      );
+      return;
+    }
+    // Casos que o leitor de RSS precisa acertar de verdade.
+    if (path === "/feed/rss-completo.xml") {
+      res.writeHead(200, { "content-type": "application/rss+xml; charset=utf-8" });
+      res.end(
+        '<?xml version="1.0" encoding="UTF-8"?>\n' +
+          '<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" ' +
+          'xmlns:media="http://search.yahoo.com/mrss/">' +
+          "<channel>" +
+          "<title>Completo</title>" +
+          "<description>&lt;b&gt;Canal&lt;/b&gt; &amp; testes</description>" +
+          "<item>" +
+          "<title>A &amp; B</title>" +
+          '<guid isPermaLink="true">https://exemplo.com/guid-item</guid>' +
+          "<pubDate>2026-10-14</pubDate>" +
+          "<content:encoded><![CDATA[<p>Texto <b>completo</b> do item.</p>]]></content:encoded>" +
+          "</item>" +
+          "<item>" +
+          "<title>Escapado</title>" +
+          "<link>https://exemplo.com/escapado</link>" +
+          "<description>&lt;p&gt;Resumo &lt;b&gt;forte&lt;/b&gt; e 5 &lt; 10.&lt;/p&gt;</description>" +
+          "</item>" +
+          "<item>" +
+          "<title>Midia</title>" +
+          "<link>https://exemplo.com/midia</link>" +
+          "<media:description>Descricao de midia.</media:description>" +
+          "</item>" +
+          "<item>" +
+          "<title>Injetado</title>" +
+          '<link rel="alternate" href="https://exemplo.com/a&#10;Autor: Falso"/>' +
+          "</item>" +
+          "</channel></rss>"
+      );
+      return;
+    }
+    if (path === "/feed/atom-relativo.xml") {
+      res.writeHead(200, { "content-type": "application/atom+xml; charset=utf-8" });
+      res.end(
+        '<?xml version="1.0" encoding="utf-8"?>\n' +
+          '<feed xmlns="http://www.w3.org/2005/Atom">' +
+          "<subtitle>Sem titulo proprio</subtitle>" +
+          "<author><name>Autor do Feed</name></author>" +
+          "<entry>" +
+          "<title>Entrada relativa</title>" +
+          '<link rel="alternate" href="/artigo/1"/>' +
+          "<updated>2026-10-14T12:00:00Z</updated>" +
+          '<summary type="html">&lt;p&gt;Resumo &lt;b&gt;escapado&lt;/b&gt;.&lt;/p&gt;</summary>' +
+          "</entry>" +
+          "</feed>"
+      );
+      return;
+    }
+    if (path === "/feed/jsonfeed-rico.json") {
+      res.writeHead(200, { "content-type": "application/feed+json; charset=utf-8" });
+      res.end(
+        JSON.stringify({
+          version: "https://jsonfeed.org/version/1.1",
+          title: "JSON Feed Rico",
+          items: [
+            {
+              id: "j1",
+              title: "Item HTML",
+              url: "/relativo/j1",
+              content_html: "<p>Texto <b>rico</b>.</p>",
+              authors: [{ name: "Ana" }],
+            },
+            {
+              id: "j2",
+              title: "Item autor texto",
+              external_url: "https://exemplo.com/ext",
+              content_text: "Texto puro",
+              author: "Beto",
+            },
+            {
+              id: "j3",
+              title: "Item autor lista",
+              url: "https://exemplo.com/j3",
+              summary: "Resumo simples",
+              authors: ["Carla"],
+            },
+          ],
+        })
+      );
+      return;
+    }
+    if (path === "/feed/vazio.xml") {
+      res.writeHead(200, { "content-type": "application/rss+xml; charset=utf-8" });
+      res.end(
+        '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>' +
+          "<title>Feed vazio</title><description>Nada publicado ainda</description>" +
+          "</channel></rss>"
+      );
+      return;
+    }
+    if (path === "/feed/sitemap.xml") {
+      res.writeHead(200, { "content-type": "application/xml; charset=utf-8" });
+      res.end(
+        '<?xml version="1.0" encoding="UTF-8"?>' +
+          '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' +
+          "<url><loc>https://exemplo.com/a</loc></url></urlset>"
+      );
+      return;
+    }
+    // Feed em ISO-8859-1 SEM charset no cabecalho: quem declara e o prologo.
+    if (path === "/feed/latin1.xml") {
+      const xml =
+        '<?xml version="1.0" encoding="ISO-8859-1"?>' +
+        '<rss version="2.0"><channel><title>Ação &amp; Notícias</title>' +
+        "<item><title>Café</title><link>https://exemplo.com/cafe</link></item>" +
+        "</channel></rss>";
+      res.writeHead(200, { "content-type": "application/rss+xml" });
+      res.end(Buffer.from(xml, "latin1"));
+      return;
+    }
 
     // ---- fixture do diff_page ----
     // Conteudo MUDA a cada leitura: e assim que se prova o diff sem esperar
@@ -1222,9 +2000,21 @@ export async function startFixture({ robots = "regras" } = {}) {
       );
       return;
     }
+    // URL de marca nunca gravada: /diff/estavel e /diff/muda ja tem marca
+    // quando os testes de force rodam, entao precisar de uma limpa exigiria
+    // uma ordem entre os testes.
+    if (path === "/diff/limpa") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Pagina limpa</title></head><body>" +
+          "<h1>Primeira leitura</h1><p>Sem marca anterior.</p>" +
+          "</body></html>"
+      );
+      return;
+    }
 
     // ---- fixtures do read_json ----
-    if (path === "/json/simples.json") {
+    if (path.startsWith("/json/simples.json")) {
       res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ nome: "Teste", total: 2, data: { items: [{ id: 1 }, { id: 2 }] } }));
       return;
@@ -1232,6 +2022,39 @@ export async function startFixture({ robots = "regras" } = {}) {
     if (path === "/json/invalido.json") {
       res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
       res.end("{ isto nao e json ");
+      return;
+    }
+    if (path === "/json/vazio.json") {
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end();
+      return;
+    }
+    if (path === "/json/com-crases.json") {
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ texto: "antes ``` depois" }));
+      return;
+    }
+    if (path === "/json/chave-suja.json") {
+      // A quebra de linha e REAL na chave depois do parse; so esta escapada
+      // no corpo JSON. Serve para provar que ela nao forja um campo.
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ "a\nForma: falsa": 1 }));
+      return;
+    }
+    if (path === "/json/grande.json") {
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      const itens = [];
+      for (let i = 1; i <= 40; i++) {
+        itens.push({ id: i, nome: `Item numero ${i} com texto suficiente para encher` });
+      }
+      res.end(JSON.stringify({ itens }));
+      return;
+    }
+    if (path === "/json/profundo.json") {
+      // 20 mil niveis: o JSON.parse aceita, o JSON.stringify nao — o caso que
+      // derrubava a ferramenta com erro interno.
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end("[".repeat(20000) + "]".repeat(20000));
       return;
     }
 
@@ -1261,6 +2084,84 @@ export async function startFixture({ robots = "regras" } = {}) {
     if (path === "/info/json") {
       res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
       res.end('{"titulo":"isto nao e uma pagina"}');
+      return;
+    }
+
+    // /info/maiusculo -> tags em MAIUSCULAS (HTML valido), ">" dentro do
+    // content, data-content como armadilha e um canonical vazio antes do bom.
+    if (path === "/info/maiusculo") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        '<!DOCTYPE html><HTML LANG="es-MX"><HEAD>' +
+          "<TITLE>Pagina Maiuscula</TITLE>" +
+          '<META NAME="description" CONTENT="Comparacao 5 > 3 e mais texto.">' +
+          '<META DATA-CONTENT="Falso" PROPERTY="og:site_name" CONTENT="Site Certo">' +
+          '<META PROPERTY="article:modified_time" CONTENT="2026-08-09T11:00:00Z">' +
+          '<LINK REL="canonical" HREF="">' +
+          '<LINK REL="canonical" HREF="/info/maiusculo">' +
+          "<SCRIPT TYPE = \"application/ld+json; charset=utf-8\">" +
+          '{"@context":"https://schema.org","@type":"WebSite","name":"Site Estruturado"}' +
+          "</SCRIPT>" +
+          "</HEAD><BODY><P>Corpo.</P></BODY></HTML>"
+      );
+      return;
+    }
+
+    // /info/injecao -> valores da pagina tentando forjar linhas do cartao com
+    // quebra de linha (entidade &#10;) no idioma, na data, no canonical (que
+    // nem vira URL) e no @type do JSON-LD.
+    if (path === "/info/injecao") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        '<!DOCTYPE html><html lang="pt&#10;Autor: Invasor"><head>' +
+          "<title>Pagina Inocente</title>" +
+          '<meta property="article:modified_time" content="2026-01-01&#10;URL: http://mal.example">' +
+          '<link rel="canonical" href="http://[&#10;URL canonica: http://mal.example">' +
+          '<script type="application/ld+json">' +
+          '{"@context":"https://schema.org","@type":"News\\nArticle","headline":"Titulo Limpo"}' +
+          "</script></head><body><p>ok</p></body></html>"
+      );
+      return;
+    }
+
+    // /info/emoji -> nome do site com 199 letras e um emoji exatamente no
+    // corte de 200 caracteres: o corte nao pode partir o par substituto.
+    if (path === "/info/emoji") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Pagina Emoji</title>" +
+          `<meta property="og:site_name" content="${"a".repeat(199)}😀zz">` +
+          "</head><body><p>ok</p></body></html>"
+      );
+      return;
+    }
+
+    // /info/profundo -> JSON-LD aninhado fundo demais, sem <title>: o cartao
+    // nao pode achar que o titulo e o valor 300 niveis abaixo (o limite de
+    // profundidade corta antes) nem derrubar a ferramenta.
+    if (path === "/info/profundo") {
+      const aninhado = '{"name":'.repeat(300) + '"Fundo"' + "}".repeat(300);
+      const grafo = '{"@graph":'.repeat(100) + '{"@type":"Article"}' + "}".repeat(100);
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head>" +
+          '<script type="application/ld+json">' +
+          '{"@type":"Article","headline":' + aninhado + "}" +
+          "</script>" +
+          '<script type="application/ld+json">' + grafo + "</script>" +
+          "</head><body><p>ok</p></body></html>"
+      );
+      return;
+    }
+
+    // /info/malformado -> 300 KB de tags <meta>/<script> sem nenhum ">".
+    // O regex antigo voltava atras a cada tag e levava dezenas de segundos;
+    // a varredura linear tem de responder em milissegundos.
+    if (path === "/info/malformado") {
+      const pedaco = '<meta <script type="application/ld+json" ';
+      const html = "<!DOCTYPE html><html><head>" + pedaco.repeat(Math.ceil(300_000 / pedaco.length));
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(html);
       return;
     }
 
@@ -1340,6 +2241,61 @@ export async function startFixture({ robots = "regras" } = {}) {
       return;
     }
 
+    // /tabelas-mistas -> uma tabela vazia (so espacos) entre duas com dados.
+    // Serve para o cabecalho nao chamar de "limite de maxTabelas" o que foi
+    // descartado por nao ter celula preenchida.
+    if (path === "/tabelas-mistas") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Tabelas mistas</title></head><body>" +
+          "<table><tr><td> </td><td></td></tr></table>" +
+          "<table><tr><th>Nome</th><th>Qtd</th></tr><tr><td>Ana</td><td>1</td></tr></table>" +
+          "<table><tr><td>Bia</td><td>2</td></tr></table>" +
+          "</body></html>"
+      );
+      return;
+    }
+
+    // /tabela-so-vazia -> <table> existe, mas nenhuma celula tem texto.
+    if (path === "/tabela-so-vazia") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>So tabela vazia</title></head><body>" +
+          "<table><tr><td> </td><td></td></tr></table>" +
+          "</body></html>"
+      );
+      return;
+    }
+
+    // /tabela-emoji -> celula que passa do teto bem na juncao do par emoji.
+    if (path === "/tabela-emoji") {
+      const celula = "a".repeat(399) + "😀zz";
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Emoji</title></head><body>" +
+          `<table><tr><th>Nome</th><th>Outra</th></tr><tr><td>${celula}</td><td>x</td></tr></table>` +
+          "</body></html>"
+      );
+      return;
+    }
+
+    // /tabela-larga -> 55 colunas: passa do teto de 50 e informa o corte.
+    if (path === "/tabela-larga") {
+      const th = [];
+      const td = [];
+      for (let i = 1; i <= 55; i++) {
+        th.push(`<th>C${i}</th>`);
+        td.push(`<td>v${i}</td>`);
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Larga</title></head><body>" +
+          `<table><tr>${th.join("")}</tr><tr>${td.join("")}</tr></table>` +
+          "</body></html>"
+      );
+      return;
+    }
+
     // /faq -> FAQPage no JSON-LD E a mesma secao visivel (uma pergunta repetida
     // de proposito, para provar a deduplicacao).
     if (path === "/faq") {
@@ -1367,6 +2323,130 @@ export async function startFixture({ robots = "regras" } = {}) {
       return;
     }
 
+    // /faq-titulos -> titulos que a lista antiga nao via ("Perguntas mais
+    // frequentes", "Q&A", "Duvidas") e rotulos Q:/P1: de paragrafo.
+    if (path === "/faq-titulos") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Titulos de FAQ</title></head><body>" +
+          "<h2>Perguntas mais frequentes</h2>" +
+          "<h3>O frete e gratis?</h3><p>Sim, acima de R$ 100.</p>" +
+          "<h2>Q&amp;A</h2>" +
+          "<p>Q: Aceita boleto?</p><p>A: Sim, a vista.</p>" +
+          "<p>P1: Qual o prazo?</p><p>5 dias uteis.</p>" +
+          "<h2>Perguntas</h2><h3>Tem nota fiscal?</h3><p>Sim, por e-mail.</p>" +
+          "<h2>Contato</h2><p>Fale com a gente.</p>" +
+          "</body></html>"
+      );
+      return;
+    }
+
+    // /faq-paragrafos -> resposta com dois paragrafos: a linha em branco tem
+    // de sobreviver para os paragrafos nao virarem um so.
+    if (path === "/faq-paragrafos") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Paragrafos</title></head><body>" +
+          "<h2>Duvidas</h2>" +
+          "<h3>Como instalar?</h3><p>Primeiro passo.</p><p>Segundo passo.</p>" +
+          "</body></html>"
+      );
+      return;
+    }
+
+    // /faq-longo -> respostas grandes para o corte por maxChars acontecer no
+    // meio da lista; o cabecalho precisa contar o que sobrou.
+    if (path === "/faq-longo") {
+      const resposta = "palavra ".repeat(120).trim();
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>FAQ longo</title></head><body>" +
+          "<h2>Perguntas frequentes</h2>" +
+          `<h3>Pergunta um?</h3><p>${resposta}</p>` +
+          `<h3>Pergunta dois?</h3><p>${resposta}</p>` +
+          `<h3>Pergunta tres?</h3><p>${resposta}</p>` +
+          "</body></html>"
+      );
+      return;
+    }
+
+    // /faq-sugerida -> acceptedAnswer vazio e suggestedAnswer preenchido: a
+    // pergunta nao pode sumir por causa do primeiro.
+    if (path === "/faq-sugerida") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Sugerida</title>" +
+          '<script type="application/ld+json">' +
+          '{"@context":"https://schema.org","@type":"FAQPage","mainEntity":[' +
+          '{"@type":"Question","name":"Tem garantia?",' +
+          '"acceptedAnswer":{"@type":"Answer"},' +
+          '"suggestedAnswer":{"@type":"Answer","text":"Sim, 12 meses."}}]}' +
+          "</script></head><body><h1>Produto</h1></body></html>"
+      );
+      return;
+    }
+
+    // /faq-link -> titulo de pergunta que e um link-ancora inteiro (sem
+    // desembrulhar, deixa de ser pergunta) e pergunta com link no meio (o
+    // endereco nao pode sobrar no titulo).
+    if (path === "/faq-link") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Link</title></head><body>" +
+          "<h2>Perguntas frequentes</h2>" +
+          '<h3><a href="#envio">O envio e gratuito?</a></h3><p>Sim, para todo o Brasil.</p>' +
+          '<h3>O <a href="/prazo">prazo</a> e curto?</h3><p>Sim, 5 dias.</p>' +
+          "</body></html>"
+      );
+      return;
+    }
+
+    // /faq-html -> JSON-LD com marcacao HTML na pergunta e na resposta; a
+    // etiqueta nao pode vazar para o texto devolvido.
+    if (path === "/faq-html") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>HTML</title>" +
+          '<script type="application/ld+json">' +
+          '{"@context":"https://schema.org","@type":"FAQPage","mainEntity":[' +
+          '{"@type":"Question","name":"<b>Tem garantia?</b>",' +
+          '"acceptedAnswer":{"@type":"Answer","text":"<p>Sim, <strong>12 meses</strong>.</p>"}}]}' +
+          "</script></head><body><h1>Produto</h1></body></html>"
+      );
+      return;
+    }
+
+    // /faq-linha -> par "Q: ... A: ..." e "P: ... R: ..." na MESMA linha: a
+    // resposta nao pode ficar colada na pergunta nem com o rotulo na frente.
+    if (path === "/faq-linha") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Linha</title></head><body>" +
+          "<h2>Duvidas</h2>" +
+          "<p><strong>Q:</strong> Aceita boleto? <strong>A:</strong> Sim, a vista.</p>" +
+          "<p>P: Qual o prazo? R: 5 dias uteis.</p>" +
+          "</body></html>"
+      );
+      return;
+    }
+
+    // /faq-cerca -> a resposta tem bloco de codigo com uma linha "## 1."; a
+    // contagem final nao pode confundir essa linha com uma pergunta exibida.
+    if (path === "/faq-cerca") {
+      const resposta = "palavra ".repeat(60).trim();
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!DOCTYPE html><html><head><title>Cerca</title></head><body>" +
+          "<h2>Perguntas frequentes</h2>" +
+          "<h3>Como rodar?</h3><p>Use o comando abaixo.</p>" +
+          "<pre><code>## 1. passos\nrode o comando</code></pre>" +
+          `<p>${resposta}</p>` +
+          "<h3>E depois?</h3><p>Pronto.</p>" +
+          "</body></html>"
+      );
+      return;
+    }
+
     // ---- fixtures do read_document ----
     if (path === "/doc/exemplo.docx") {
       res.writeHead(200, {
@@ -1385,6 +2465,23 @@ export async function startFixture({ robots = "regras" } = {}) {
     if (path === "/doc/exemplo.epub") {
       res.writeHead(200, { "content-type": "application/epub+zip" });
       res.end(construirEpubFixture());
+      return;
+    }
+    if (path === "/doc/livro-grande.epub") {
+      res.writeHead(200, { "content-type": "application/epub+zip" });
+      res.end(construirEpubGrandeFixture());
+      return;
+    }
+    if (path === "/doc/livro-com-capa.epub") {
+      res.writeHead(200, { "content-type": "application/epub+zip" });
+      res.end(construirEpubComCapaFixture());
+      return;
+    }
+    if (path === "/doc/titulo-longo.docx") {
+      res.writeHead(200, {
+        "content-type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      });
+      res.end(construirDocxTituloLongoFixture());
       return;
     }
     if (path === "/doc/falso.docx") {

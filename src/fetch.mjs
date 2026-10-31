@@ -369,6 +369,44 @@ function decoderPara(charset) {
 }
 
 /**
+ * Charset declarado dentro do próprio HTML (<meta charset> ou o http-equiv),
+ * para quando o cabeçalho HTTP não traz nenhum.
+ *
+ * Lê só os primeiros 4 KB como latin1: nessa codificação cada byte vira um
+ * caractere, então a marca é encontrada mesmo que o resto do documento esteja
+ * noutra codificação. Os navegadores fazem o mesmo (prescan), e sem isso uma
+ * página antiga em ISO-8859-1 que declara o charset só no <meta> chegava cheia
+ * de caractere quebrado.
+ */
+function charsetDoHtml(bytes) {
+  const prefixo = bytes.subarray(0, 4096).toString("latin1");
+  // As duas formas válidas: <meta charset=...> e o formato antigo
+  // http-equiv="Content-Type" com o charset dentro do content. A exigência do
+  // http-equiv na segunda evita casar um "charset=" que apareça por acaso no
+  // texto de uma description.
+  const simples = /<meta\s+charset\s*=\s*["']?([a-z0-9_.:-]+)/i.exec(prefixo);
+  if (simples) return simples[1].toLowerCase();
+  // A ordem dos atributos é livre; as duas ordens práticas são cobertas.
+  const antigo =
+    /<meta[^>]+http-equiv\s*=\s*["']?content-type["']?[^>]*charset\s*=\s*([a-z0-9_.:-]+)/i.exec(prefixo) ||
+    /<meta[^>]+charset\s*=\s*([a-z0-9_.:-]+)[^>]*http-equiv\s*=\s*["']?content-type/i.exec(prefixo);
+  return antigo ? antigo[1].toLowerCase() : "";
+}
+
+/**
+ * Charset declarado no prólogo XML (`<?xml ... encoding="..."?>`).
+ *
+ * Feed servido sem charset no cabeçalho HTTP é comum, e o prólogo é o único
+ * lugar onde um RSS em ISO-8859-1 diz a verdade — sem isto, os acentos
+ * chegavam quebrados. O prólogo é o começo do documento, então 1 KB basta.
+ */
+function charsetDoXml(bytes) {
+  const prefixo = bytes.subarray(0, 1024).toString("latin1").replace(/^\u00ef\u00bb\u00bf/, "");
+  const declarado = /^\s*<\?xml\b[^>]*\bencoding\s*=\s*["']([a-z0-9_.:-]+)["']/i.exec(prefixo);
+  return declarado ? declarado[1].toLowerCase() : "";
+}
+
+/**
  * Decodifica o buffer de acordo com o charset do content-type ou detecta BOM.
  */
 async function decodeBuffer(buffer, contentType) {
@@ -387,8 +425,21 @@ async function decodeBuffer(buffer, contentType) {
   if (bytes.length >= 2 && bytes[0] === 0xFF && bytes[1] === 0xFE) {
     return (decoderPara("utf-16le") || decoderUtf8).decode(bytes.subarray(2));
   }
+  // O cabeçalho vence a marca do documento (é o que a HTTP define); a marca só
+  // entra quando não há charset no cabeçalho ou quando ele é desconhecido.
   if (charset) {
     const dec = decoderPara(charset);
+    if (dec) return dec.decode(bytes);
+  }
+  const doHtml = charsetDoHtml(bytes);
+  if (doHtml) {
+    const dec = decoderPara(doHtml);
+    if (dec) return dec.decode(bytes);
+  }
+  // XML (feed, sitemap) declara o charset no prólogo, não em <meta>.
+  const doXml = charsetDoXml(bytes);
+  if (doXml) {
+    const dec = decoderPara(doXml);
     if (dec) return dec.decode(bytes);
   }
   return decoderUtf8.decode(bytes);
@@ -801,21 +852,48 @@ export function clampTimeoutMs(value) {
 
 /**
  * Trunca um texto ao limite de caracteres.
+ *
+ * O corte recua um caractere quando cai no meio de um par surrogado (emoji e
+ * outros caracteres fora do plano básico): cortar entre os dois pedaços entrega
+ * texto inválido, que aparece como caractere quebrado no cliente.
+ *
+ * O aviso diz quantos caracteres existem no total e aponta as buscas que leem a
+ * página inteira. "Peça com maxChars maior" só entra abaixo do teto — no teto,
+ * é um conselho que não leva a nada. `dicaDeBusca: false` tira a menção a
+ * find_on_page/find_relevant: feeds e JSON não são indexados por elas.
+ *
+ * `shown` é quantos caracteres do texto ORIGINAL sobraram (sem o aviso). Quem
+ * mostra "(exibidos N)" usa este número — contar `text.length` somaria o aviso
+ * e diria que a página entregou mais do que entregou.
  */
-export function truncate(text, maxChars) {
-  if (text.length <= maxChars) return { text, truncated: false };
+export function truncate(text, maxChars, { dicaDeBusca = true } = {}) {
+  if (text.length <= maxChars) return { text, truncated: false, shown: text.length };
+  let corte = maxChars;
+  const ultimo = text.charCodeAt(corte - 1);
+  if (ultimo >= 0xd800 && ultimo <= 0xdbff) corte--;
+  // A dica de busca vale para páginas HTML lidas pelo read_page. Feeds e JSON
+  // não são indexados por find_on_page/find_relevant, então quem chama essas
+  // ferramentas desliga a dica para não prometer uma busca que não existe.
+  const caminho =
+    (maxChars < HARD_MAX_CHARS
+      ? `Para ver o resto, repita com maxChars maior (ate ${HARD_MAX_CHARS})`
+      : "") +
+    (dicaDeBusca
+      ? `${maxChars < HARD_MAX_CHARS ? "; em paginas HTML, " : "Em paginas HTML, "}find_on_page e find_relevant buscam no texto todo da pagina`
+      : "");
   return {
     text:
-      text.slice(0, maxChars) +
-      `\n\n[... conteudo truncado em ${maxChars} caracteres. Peca o restante com maxChars maior, ou use extract_links para navegar ...]`,
+      text.slice(0, corte) +
+      `\n\n[... conteudo truncado em ${corte} caracteres (de ${text.length}).${caminho ? " " + caminho : ""} ...]`,
     truncated: true,
+    shown: corte,
   };
 }
 
 /**
  * Formata o resultado final de leitura.
  */
-export function formatReadResult({ finalUrl, meta, text, truncated, fullLength, extraLabel }) {
+export function formatReadResult({ finalUrl, meta, text, truncated, shown, fullLength, extraLabel }) {
   const lines = [];
   lines.push(`# ${meta.title || "(sem título)"}`);
   lines.push(`URL: ${finalUrl}`);
@@ -825,7 +903,7 @@ export function formatReadResult({ finalUrl, meta, text, truncated, fullLength, 
   if (meta.published) lines.push(`Publicado: ${meta.published}`);
   lines.push(
     `Conteudo: ${fullLength} caracteres` +
-      (truncated ? ` (exibidos ${text.length})` : "")
+      (truncated ? ` (exibidos ${shown})` : "")
   );
   lines.push("");
   lines.push(text);
@@ -860,12 +938,13 @@ export function isConteudoBruto(contentType, html) {
  */
 export function conteudoBrutoResult(html, finalUrl, maxChars) {
   const texto = html.indexOf("\r") === -1 ? html : html.replace(/\r\n?/g, "\n");
-  const { text, truncated } = truncate(texto, maxChars);
+  const { text, truncated, shown } = truncate(texto, maxChars);
   return formatReadResult({
     finalUrl,
     meta: extractMeta(html),
     text,
     truncated,
+    shown,
     fullLength: texto.length,
     extraLabel: "Conteúdo de texto puro/XML (sem conversão para markdown)",
   });
@@ -928,7 +1007,7 @@ function guardarNoCache({ cacheKey, payload, extrair }) {
  * `revalidacao`, pula a rechecagem de cache — a versão vencida está lá de
  * propósito; o objetivo é atualizá-la.
  */
-async function buscarEAquecer(url, { timeoutMs, signal, retries, revalidacao = false, chave = null, extrair = null, maxBytes = MAX_RESPONSE_BYTES, permissoDeCorte = false, checkpoints = null, aoCheckpoint = null } = {}) {
+async function buscarEAquecer(url, { timeoutMs, signal, retries, revalidacao = false, chave = null, extrair = null, binario = false, maxBytes = MAX_RESPONSE_BYTES, permissoDeCorte = false, checkpoints = null, aoCheckpoint = null } = {}) {
   const cacheKey = chave || chaveCanonica(url);
   if (!revalidacao) {
     // Quem esperou na junção pode encontrar a entrada que outro pedido acabou
@@ -982,7 +1061,10 @@ async function buscarEAquecer(url, { timeoutMs, signal, retries, revalidacao = f
           signal,
           retries,
           condicional,
-          decodificar: !extrair,
+          // `binario` mantém o buffer mesmo sem extrator: é o contrato do
+          // fetchBinarioCached (PDF e documentos extraem, mas o sitemap .gz
+          // precisa dos bytes crus para descompactar).
+          decodificar: !extrair && !binario,
           maxBytes,
           permitirCorte: permissoDeCorte,
           checkpoints,
@@ -1015,11 +1097,11 @@ async function buscarEAquecer(url, { timeoutMs, signal, retries, revalidacao = f
  * não pedidos que a pediram (a rajada toda colapsa em uma). Erros são
  * engolidos: falhou, a entrada vencida segue valendo até sair da janela.
  */
-function revalidarEmSegundoPlano(chave, url, { timeoutMs, retries, extrair, juncao = chave, maxBytes = MAX_RESPONSE_BYTES } = {}) {
+function revalidarEmSegundoPlano(chave, url, { timeoutMs, retries, extrair, binario = false, juncao = chave, maxBytes = MAX_RESPONSE_BYTES } = {}) {
   coalescedorDeBuscas
     .executar(juncao, () => {
       revalidacoes.tentadas++;
-      return buscarEAquecer(url, { timeoutMs, retries, revalidacao: true, chave, extrair, maxBytes }).catch((err) => {
+      return buscarEAquecer(url, { timeoutMs, retries, revalidacao: true, chave, extrair, binario, maxBytes }).catch((err) => {
         revalidacoes.falhas++;
         throw err;
       });
@@ -1222,11 +1304,11 @@ export async function fetchBinarioCached(url, {
   const juncao = chaveDaJuncao(chave, "b" + sufixo);
   const hit = pageCache.get(chave);
   if (hit) {
-    if (hit.stale) revalidarEmSegundoPlano(chave, url, { timeoutMs, retries, extrair, juncao, maxBytes });
+    if (hit.stale) revalidarEmSegundoPlano(chave, url, { timeoutMs, retries, extrair, binario: true, juncao, maxBytes });
     return hit.payload;
   }
   const busca = coalescedorDeBuscas.executar(juncao, () =>
-    buscarEAquecer(url, { timeoutMs: Math.max(DEFAULT_TIMEOUT_MS, timeoutMs), retries, chave, extrair, maxBytes })
+    buscarEAquecer(url, { timeoutMs: Math.max(DEFAULT_TIMEOUT_MS, timeoutMs), retries, chave, extrair, binario: true, maxBytes })
   );
   return aguardarBuscaCompartilhada(busca, { timeoutMs, signal, url });
 }

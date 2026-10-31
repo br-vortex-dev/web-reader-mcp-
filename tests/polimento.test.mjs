@@ -150,6 +150,57 @@ test("tamanhoDaMarca conta bytes, não caracteres", () => {
   assert.equal(tamanhoDaMarca({ hash: "abcd", texto: "ação" }), 4 + 6);
 });
 
+test("URL comprida não vira linha infinita no cabeçalho do diff", () => {
+  const saida = formatarSaidaDiff({
+    finalUrl: `https://exemplo.com/${"x".repeat(5000)}`,
+    primeiraVez: true,
+    gravado: true,
+    diff: null,
+    hashAntes: null,
+    hashDepois: "abc",
+    maxChars: 8000,
+  });
+  const linhas = saida.split("\n");
+  const url = linhas.find((l) => l.startsWith("URL:")) || "";
+  assert.ok(url.length <= 2010, `URL sem teto: ${url.length} caracteres`);
+  assert.ok(linhas[0].length <= 220, `título sem teto: ${linhas[0].length} caracteres`);
+});
+
+test("página grande já avisa da janela de 64 KB na primeira leitura", () => {
+  const saida = formatarSaidaDiff({
+    finalUrl: "https://exemplo.com/pagina",
+    primeiraVez: true,
+    gravado: true,
+    diff: null,
+    hashAntes: null,
+    hashDepois: "abc",
+    maxChars: 8000,
+    marcaTruncada: true,
+  });
+  // Aviso só na mudança deixava a pessoa gravar a marca sem saber que o diff
+  // futuro nunca enxergaria o resto da página.
+  assert.match(saida, /Observacao: a marca guarda os primeiros 64 KB/);
+});
+
+test("corte do diff nunca deixa emoji partido no meio", () => {
+  const linhas = Array.from({ length: 300 }, () => "casa 🏠");
+  // Oito valores seguidos cobrem todas as posições possíveis dentro do par
+  // surrogado: um deles cai exatamente no meio do emoji.
+  for (const maxChars of [700, 701, 702, 703, 704, 705, 706, 707]) {
+    const saida = formatarSaidaDiff({
+      finalUrl: "https://exemplo.com/pagina",
+      primeiraVez: false,
+      gravado: true,
+      diff: { grande: false, iguais: false, adicionadas: linhas, removidas: [] },
+      hashAntes: "a",
+      hashDepois: "b",
+      maxChars,
+    });
+    assert.match(saida, /diff truncado em/);
+    assert.doesNotMatch(saida, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+  }
+});
+
 /* ------------------------------- feeds ---------------------------------- */
 
 test("Atom: alternate vence self/enclosure quando há vários <link>", () => {

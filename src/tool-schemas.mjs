@@ -55,8 +55,10 @@ export const TOOLS = [
       openWorldHint: true,
     },
     description:
-      "Acessa uma página e lista seus links (texto + URL absoluta), sem duplicatas. " +
-      "Use para descobrir para onde uma página aponta e escolher a próxima página a ler.",
+      "Acessa uma página e lista seus links (texto + URL absoluta), sem duplicatas, " +
+      "mostrando primeiro os links do conteúdo e depois os de menu, cabeçalho, rodapé e " +
+      "barra lateral. Use para descobrir para onde uma página aponta e escolher a próxima " +
+      "página a ler.",
     inputSchema: {
       type: "object",
       properties: {
@@ -77,8 +79,10 @@ export const TOOLS = [
       openWorldHint: true,
     },
     description:
-      "Lê várias páginas por chamada (máx 30 URLs, em lotes paralelos) e devolve o conteúdo de cada uma, " +
-      "com o status de sucesso/falha por URL.",
+      "Lê várias páginas por chamada (máx 30 URLs, em paralelo) e devolve uma seção por URL — o " +
+      "conteúdo ou o erro daquela página. URLs repetidas — mesmo endereço, inclusive com parâmetros " +
+      "de rastreio — são lidas uma vez só. A chamada tem prazo próprio: o que não couber volta " +
+      "marcado como não lido.",
     inputSchema: {
       type: "object",
       properties: {
@@ -89,9 +93,12 @@ export const TOOLS = [
         },
         maxChars: {
           type: "number",
-          description: "Máximo de caracteres por página (padrão 8000)",
+          description: "Máximo de caracteres por página (padrão 8000, max 25000)",
         },
-        timeoutMs: { type: "number", description: "Timeout por requisição em ms (padrão 8000)" },
+        timeoutMs: {
+          type: "number",
+          description: "Timeout de cada requisição em ms (padrão 8000); a chamada inteira tem prazo próprio",
+        },
       },
       required: ["urls"],
     },
@@ -106,9 +113,9 @@ export const TOOLS = [
       openWorldHint: true,
     },
     description:
-      "Descobre as URLs de um site: lê o sitemap.xml (e variantes, incluindo sitemap indexes) " +
-      "e lista as páginas encontradas. Se não houver sitemap, devolve os links internos da home. " +
-      "Use para saber o que dá para ler num site antes de chamar read_multiple_pages.",
+      "Descobre as URLs de um site: lê o sitemap.xml (e variantes, incluindo sitemap indexes e " +
+      "arquivos .xml.gz) e lista as páginas encontradas. Se não houver sitemap, devolve os links " +
+      "internos da home. Use para saber o que dá para ler num site antes de chamar read_multiple_pages.",
     inputSchema: {
       type: "object",
       properties: {
@@ -130,7 +137,9 @@ export const TOOLS = [
     },
     description:
       "Lê um site sozinho: começa na URL, extrai os links internos e vai seguindo pelos não visitados " +
-      "(BFS, lotes paralelos), devolvendo o conteúdo de cada página. " +
+      "(busca em largura, várias páginas em paralelo), devolvendo o conteúdo de cada página. " +
+      "Páginas que falham aparecem rotuladas no resultado, com o resumo no cabeçalho; o que ficar fora " +
+      "do limite de páginas, do prazo ou do teto de saída também é avisado. " +
       "Ideal para varrer um blog, documentação ou seção de notícias sem a IA ter que pedir URL por URL. " +
       "Máximo de 30 páginas por chamada.",
     inputSchema: {
@@ -280,7 +289,9 @@ export const TOOLS = [
         url: { type: "string", description: "URL completa (http/https) que devolve JSON" },
         path: {
           type: "string",
-          description: "Caminho dentro do JSON, separado por ponto (ex.: 'data.items'). Sem ele, devolve a raiz",
+          description:
+            "Caminho dentro do JSON, separado por ponto (ex.: 'data.items'); aceita indice entre " +
+            "colchetes (ex.: 'data.items[0]'). Sem ele, devolve a raiz",
         },
         maxChars: {
           type: "number",
@@ -314,6 +325,7 @@ export const TOOLS = [
         matchCase: { type: "boolean", description: "Diferencia maiúsculas de minúsculas (padrão false)" },
         maxHits: { type: "number", description: "Máximo de linhas com acerto a exibir (padrão 20, max 100)" },
         contexto: { type: "number", description: "Linhas de contexto em volta de cada acerto (padrão 1, max 5)" },
+        maxChars: { type: "number", description: "Teto de caracteres da resposta (padrão 8000, max 25000)" },
         timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 8000)" },
       },
       required: ["url", "query"],
@@ -346,6 +358,7 @@ export const TOOLS = [
           type: "number",
           description: "Máximo de trechos devolvidos, do mais relevante para o menos (padrão 5, max 20)",
         },
+        maxChars: { type: "number", description: "Teto de caracteres da resposta (padrão 8000, max 25000)" },
         timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 8000)" },
       },
       required: ["url", "query"],
@@ -385,6 +398,7 @@ export const TOOLS = [
           type: "number",
           description: "Máximo de trechos por página, para uma fonte não soterrar as outras (padrão 2, max 5)",
         },
+        maxChars: { type: "number", description: "Teto de caracteres da resposta (padrão 8000, max 25000)" },
         timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 8000)" },
       },
       required: ["urls", "query"],
@@ -492,7 +506,7 @@ export const TOOLS = [
           type: "number",
           description: "Máximo de caracteres da saída (padrão 8000, max 25000)",
         },
-        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 8000)" },
+        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 20000)" },
       },
       required: ["url"],
     },
@@ -518,7 +532,7 @@ export const TOOLS = [
           type: "number",
           description: "Máximo de caracteres do texto retornado (padrão 8000, max 25000)",
         },
-        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 8000)" },
+        timeoutMs: { type: "number", description: "Timeout da requisição em ms (padrão 20000)" },
       },
       required: ["url"],
     },
@@ -535,8 +549,10 @@ export const TOOLS = [
     description:
       "Compara a página com a leitura anterior e devolve SÓ o que mudou (linhas adicionadas e " +
       "removidas). A primeira chamada de uma URL grava o ponto de comparação; as seguintes medem " +
-      "a partir dela. Use para 'o que mudou desde ontem' em vez de reler e comparar inteiro. " +
-      "force:true regrava a marca sem comparar.",
+      "a partir dele enquanto a marca estiver viva (6 h por padrão, e a marca volta do disco se " +
+      "SNAPSHOT_DIR estiver ligado). Use para 'o que mudou desde a última vez que eu olhei' em vez " +
+      "de reler e comparar inteiro. force:true regrava a marca sem comparar. Mudança além dos 64 KB " +
+      "guardados é provada pelo hash, mas não sai linha a linha.",
     inputSchema: {
       type: "object",
       properties: {
