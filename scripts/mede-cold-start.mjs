@@ -4,10 +4,11 @@
  *
  * Por que este medidor existe: o cold start e o numero mais importante de um
  * MCP no plano free do Render (a instancia dorme depois de ~15 min) e e o unico
- * que NUNCA foi medido. O README, o plano de escala e o `live-test` todos o
- * citam de ouvido ("~50 s"), e `scripts/live-test.mjs:411` chega a anotar
- * "medido no cold" um numero colhido 3 s depois do anterior — ou seja, quente.
- * Quem nao mede isso escolhe entre plano free e starter no escuro.
+ * que NUNCA foi medido. As fontes deste repositorio dao numeros diferentes e
+ * nenhuma mediu nada: ~1 min (`docs/PLANO-ESCALA-30K.md:73`), "~50 s" como
+ * tolerancia de timeout (`scripts/live-test.mjs:24`), tentativas de 15 s no
+ * `keep-alive.yml` e ~30-50 s na nota de memoria do projeto. Quem nao mede isso
+ * escolhe entre plano free e starter no escuro — e a decisao custa US$ 7/mes.
  *
  * Como medir de verdade, sem estragar a propria medicao:
  *   1. para de chamar o servico por IDLE_MS (padrao 16 min, >15 min de sono);

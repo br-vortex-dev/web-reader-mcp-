@@ -928,10 +928,12 @@ para esgotar a memória só mandando valores de `x-forwarded-for` sempre diferen
 ### Custos e cuidados no Render
 
 - **Plano free dorme** após 15 min sem uso, e a 1ª chamada paga o cold start. O tamanho dele é
-  **divergente nas fontes deste repositório**: 10-15 s (comentário de
-  `.github/workflows/keep-alive.yml`), ~30-50 s (nota de memória do projeto) e ~1 min
-  (`docs/PLANO-ESCALA-30K.md`). Ninguém mediu — a **F0 do `docs/PLANO.md`** entrega o número,
-  porque ele é o item mais caro da latência de uma resposta.  
+  **divergente nas fontes deste repositório, e nenhuma delas mediu nada**: ~1 min
+  (`docs/PLANO-ESCALA-30K.md:73`), ~50 s na nota de memória do projeto
+  (`.workbuddy-ai/memory/MEMORY.md`) e o mesmo "~50 s" usado como tolerância de timeout em
+  `scripts/live-test.mjs:24` — que não é medida, é chute com margem. O número real sai de
+  `node scripts/mede-cold-start.mjs` (F0 do `docs/PLANO.md`), porque é o item mais caro da
+  latência de uma resposta.  
   Pra produto, use o plano pago (evita dormir e dá mais RAM).
 - **30 URLs por chamada**, em lotes de 32 (`FETCH_CONCURRENCY`): pesquisa rápida
   sem estourar memória.
